@@ -65,11 +65,16 @@ fn serve() -> Result<()> {
     let metrics = Metrics::new(config.monitoring_addr)?;
 
     let (server_tx, server_rx) = unbounded();
-    if !config.disable_electrum_rpc {
-        let listener = TcpListener::bind(config.electrum_rpc_addr)?;
-        info!("serving Electrum RPC on {}", listener.local_addr()?);
-        spawn("accept_loop", || accept_loop(listener, server_tx)); // detach accepting thread
-    };
+    // Blocknil patch (infra#139): the Electrum port is opened only once electrs can answer,
+    // after `Rpc::new` has reached bitcoind and the first sync has caught up (see below).
+    // Upstream binds it here, first thing: while bitcoind warms up (REST 503, RPC -28) or
+    // catches up, `Rpc::new` waits for minutes, and the port accepts connections that get no
+    // answer. A load balancer in front (nginx `stream` on the edge) fails over only on a
+    // refused or timed-out connect, so wallets hung on this electrs instead of moving to the
+    // other one. With the port closed until then, connects are refused and fail over at once.
+    // electrs 0.8 did the same: it started the RPC server after the initial index update.
+    // With the RPC server disabled, `server_tx` stays here unused, as upstream keeps it alive.
+    let mut server_tx = Some(server_tx);
 
     let server_batch_size = metrics.histogram_vec(
         "server_batch_size",
@@ -98,6 +103,12 @@ fn serve() -> Result<()> {
                 return Ok(()); // exit after initial sync is done
             }
             break;
+        }
+        // Blocknil patch (infra#139): caught up with bitcoind, so open the port now (once).
+        if let Some(server_tx) = server_tx.take_if(|_| !config.disable_electrum_rpc) {
+            let listener = TcpListener::bind(config.electrum_rpc_addr)?;
+            info!("serving Electrum RPC on {}", listener.local_addr()?);
+            spawn("accept_loop", || accept_loop(listener, server_tx)); // detach accepting thread
         }
         duration.observe_duration("select", || -> Result<()> {
             select! {
