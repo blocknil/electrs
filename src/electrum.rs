@@ -231,6 +231,11 @@ impl Rpc {
         self.tracker.sync(&self.daemon, self.signal.exit_flag())
     }
 
+    /// Blocknil patch (infra#139): see `Tracker::mempool_ready`.
+    pub fn mempool_ready(&self) -> bool {
+        self.tracker.mempool_ready()
+    }
+
     pub fn update_client(&self, client: &mut Client) -> Result<Vec<String>> {
         let headers = self.tracker.headers();
         let mut notifications = client

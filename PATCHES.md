@@ -10,7 +10,8 @@ The 0.12.0 line carried the same code changes with `vendor/bindex` at 0.1.2: 0.1
 changed only dependency versions and documentation, so the patches are the same and only
 the vendored bindex version differs.
 
-Two problems motivated the fork. Both are about the same address history path.
+Two problems motivated the fork. Both are about the same address history path. A third
+change (section 3) is about startup: when the Electrum port opens.
 
 ## 1. `index_lookup_limit` was dead code
 
@@ -108,6 +109,70 @@ Two details that are not obvious:
 `blockchain.scripthash.get_history` is untouched, so wallets are unaffected: they do not
 know this method and cannot be broken by it.
 
+## 3. The Electrum port opened before electrs could answer (infra#139)
+
+Upstream binds `electrum_rpc_addr` first thing in `serve()`, before `Rpc::new`. `Rpc::new`
+then waits for bitcoind: bindex's REST client retries 503 and refused connects for about
+100 s while it opens the index, and `Daemon::connect` polls until bitcoind is out of
+warm-up (RPC -28) and has every block it has headers for. After that the first sync
+catches the index up. For all of that, one to three minutes at every bitcoind start,
+electrs **accepts connections and answers nothing**: the requests queue until the main
+loop runs.
+
+Our Electrum gateway (nginx `stream` on the edge) puts two electrs behind one name, the
+second as a backup. Like any passive TCP balancer, it fails over only on a refused or
+timed-out connect. An accepted connection looks healthy, so during the wait wallets hung
+on this electrs instead of moving to the other one.
+
+**Change** (`src/server.rs`): the listener is bound once, in the main loop, after the first
+sync has caught up *and* the mempool has been loaded from bitcoind, instead of before
+`Rpc::new`. Until then a connect is refused, and the balancer moves the client to the other
+electrs straight away. electrs 0.8 did the same: it
+started its RPC server after the first index update (`RPC::start` in `run_server`). Upstream
+has no issue or PR on it (searched 2026-12-02).
+
+**The mempool** (Esra, 2026-12-02, from the review): after a restart bitcoind loads
+`mempool.dat` for a while, and until it's done `getmempoolinfo` says `loaded: false` and
+electrs's mempool sync skips (`Mempool::sync`). Opening the port then would serve wallets
+with no unconfirmed transactions. So `Mempool` now remembers whether a sync has loaded
+bitcoind's mempool (`is_synced`: set after a successful sync, never cleared), and the port
+also waits for that (`Tracker::mempool_ready`), unless `ignore_mempool` is set. While it
+waits, the main loop syncs once per `wait_duration` (10 s by default), as before. A failing
+`getmempoolinfo` or mempool poll keeps the port closed too, until a sync succeeds. So an
+electrs whose mempool RPC fails for good stays out of the gateway (it fails closed, and wallets
+use the other electrs) instead of serving an empty mempool.
+
+Side effects, accepted by Esra on 2026-12-02:
+- An address already in use is now reported after the first sync, not at start.
+- With `sync_once` the port is never opened. The option's own help already says it doesn't
+  start the Electrum server.
+- With `disable_electrum_rpc`, nothing changes.
+
+**Test:** `tests/listen_when_ready.rs` runs the binary against a fake bitcoind held in each
+wait: in warm-up (REST 503, RPC -28); behind (`blocks` < `headers`); ready, but with the
+first sync unable to finish (REST `headers` 503); and ready and synced (a chain of regtest's
+genesis block), but with the mempool not loaded (`getmempoolinfo` `loaded: false`). In each, a
+connect must be refused while electrs is waiting, and electrs must still be waiting
+afterwards. All four fail on the unpatched code ("electrs accepted a connection"). The third
+also fails if the port is bound straight after `Rpc::new`, and the fourth if the bind doesn't
+wait for the mempool. Two more hold it with `getmempoolinfo` failing and with the mempool
+poll failing: the port must stay closed. Two check the gate opens: once bitcoind is ready the
+port opens and answers `server.version`, and with `--ignore-mempool` it does so while bitcoind's
+mempool isn't loaded.
+`contrib/regtest_smoke.py` covers the other half against a real bitcoind: it connects as
+soon as electrs serves.
+
+Not covered: a bitcoind that restarts while electrs keeps running. The port is already
+open, so connects are accepted, and every request hangs while the sync blocks on bitcoind.
+After about 100 s of retries (bindex's REST client) electrs exits with an error. Its unit
+restarts it (`Restart=`), and from then on the fix applies: the port stays closed until
+bitcoind is ready. So a bitcoind restart under a running electrs means up to about 100 s of
+hanging clients (measured in the infra#139 review). Where electrs is restarted with bitcoind,
+that case doesn't arise: chain's unit has `PartOf=bitcoind.service` (infra#133), and home's
+gets it as a drop-in (infra#139, `home/electrs-bitcoind.conf` in blocknil/infra). One gap
+remains on both boxes: after a bitcoind crash, the restart `PartOf=` passes on comes only when
+bitcoind's own `Restart=` fires (`RestartSec=10`), so clients can hang for about 10 s first.
+
 ## Changes in `vendor/bindex`
 
     src/index/mod.rs   TxNum::{MAX, from_u32, to_u32}         (build a seek position)
@@ -147,3 +212,7 @@ method our clients use, `blockchain.scripthash.get_history_paged` in every shape
 `index_lookup_limit` refusal. Its expectations come from bitcoind (`getblock ... 3`), not from
 electrs, so the two cannot agree on something wrong. Pass `--bitcoind-dir` if Core 32.1 is not
 at `~/core-releases/32.1`.
+
+    cargo test --locked
+
+runs the unit tests and `tests/listen_when_ready.rs` (section 3), which needs no bitcoind.

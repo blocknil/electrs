@@ -80,6 +80,12 @@ impl Tracker {
         Ok(done)
     }
 
+    /// Blocknil patch (infra#139): the mempool is ready to serve: loaded from bitcoind at least
+    /// once, or not used at all (`ignore_mempool`).
+    pub(crate) fn mempool_ready(&self) -> bool {
+        self.ignore_mempool || self.mempool.is_synced()
+    }
+
     pub(crate) fn status(&self) -> Result<()> {
         Ok(())
     }
