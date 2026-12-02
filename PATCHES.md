@@ -138,7 +138,9 @@ with no unconfirmed transactions. So `Mempool` now remembers whether a sync has 
 bitcoind's mempool (`is_synced`: set after a successful sync, never cleared), and the port
 also waits for that (`Tracker::mempool_ready`), unless `ignore_mempool` is set. While it
 waits, the main loop syncs once per `wait_duration` (10 s by default), as before. A failing
-`getmempoolinfo` or mempool poll keeps the port closed too, until a sync succeeds.
+`getmempoolinfo` or mempool poll keeps the port closed too, until a sync succeeds. So an
+electrs whose mempool RPC fails for good stays out of the gateway (it fails closed, and wallets
+use the other electrs) instead of serving an empty mempool.
 
 Side effects, accepted by Esra on 2026-12-02:
 - An address already in use is now reported after the first sync, not at start.
@@ -153,7 +155,10 @@ genesis block), but with the mempool not loaded (`getmempoolinfo` `loaded: false
 connect must be refused while electrs is waiting, and electrs must still be waiting
 afterwards. All four fail on the unpatched code ("electrs accepted a connection"). The third
 also fails if the port is bound straight after `Rpc::new`, and the fourth if the bind doesn't
-wait for the mempool.
+wait for the mempool. Two more hold it with `getmempoolinfo` failing and with the mempool
+poll failing: the port must stay closed. Two check the gate opens: once bitcoind is ready the
+port opens and answers `server.version`, and with `--ignore-mempool` it does so while bitcoind's
+mempool isn't loaded.
 `contrib/regtest_smoke.py` covers the other half against a real bitcoind: it connects as
 soon as electrs serves.
 
