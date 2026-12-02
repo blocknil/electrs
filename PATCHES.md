@@ -130,23 +130,35 @@ balancer moves the client to the other electrs straight away. electrs 0.8 did th
 started its RPC server after the first index update (`RPC::start` in `run_server`). Upstream
 has no issue or PR on it (searched 2026-12-02).
 
-Side effects, all accepted:
+Side effects. The first two need Esra's acceptance in the PR:
 - An address already in use is now reported after the first sync, not at start.
 - With `sync_once` the port is never opened. The option's own help already says it doesn't
   start the Electrum server.
 - With `disable_electrum_rpc`, nothing changes.
 
-**Test:** `tests/listen_when_ready.rs` runs the binary against a fake bitcoind that stays
-in warm-up (REST 503, RPC -28), and against one that stays behind (`blocks` < `headers`).
-In both, a connect must be refused while electrs is waiting, and electrs must still be
-waiting afterwards. Both fail on the unpatched code ("electrs accepted a connection").
+"Caught up" means the blocks, not the mempool. The first sync's mempool step
+(`Tracker::sync`) loads what bitcoind has. While bitcoind is still loading `mempool.dat`, that
+is less than the full mempool, so the port can open with a partial or empty mempool, which
+then fills on later syncs. That was so before this change too (upstream answered from the
+same state once its main loop ran). Whether to also wait for bitcoind's mempool `loaded` flag
+(unless `ignore_mempool`) is a question for Esra, raised in the review.
+
+**Test:** `tests/listen_when_ready.rs` runs the binary against a fake bitcoind held in each
+wait: in warm-up (REST 503, RPC -28); behind (`blocks` < `headers`); and ready, but with the
+first sync unable to finish (REST `headers` 503). In each, a connect must be refused while
+electrs is waiting, and electrs must still be waiting afterwards. All three fail on the
+unpatched code ("electrs accepted a connection"). The third also fails if the port is bound
+straight after `Rpc::new`, so it pins the "after the first sync" half.
 `contrib/regtest_smoke.py` covers the other half against a real bitcoind: it connects as
 soon as electrs serves.
 
-Not covered: a bitcoind that restarts while electrs keeps running. electrs keeps its port
-open and its clients, and requests that need bitcoind fail or wait. Where electrs is
-restarted with bitcoind (chain's unit, `PartOf=bitcoind.service`, infra#133), that case
-doesn't arise.
+Not covered: a bitcoind that restarts while electrs keeps running. The port is already
+open, so connects are accepted, and every request hangs while the sync blocks on bitcoind.
+After about 100 s of retries (bindex's REST client) electrs exits with an error. Its unit
+restarts it (`Restart=`), and from then on the fix applies: the port stays closed until
+bitcoind is ready. So a bitcoind restart under a running electrs means up to about 100 s of
+hanging clients (measured in the infra#139 review). Where electrs is restarted with bitcoind
+(chain's unit, `PartOf=bitcoind.service`, infra#133), that case doesn't arise.
 
 ## Changes in `vendor/bindex`
 
