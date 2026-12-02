@@ -30,6 +30,8 @@ pub(crate) struct Mempool {
     by_funding: BTreeSet<(ScriptHash, Txid)>,
     by_spending: BTreeSet<(OutPoint, Txid)>,
     fees: FeeHistogram,
+    // Blocknil patch (infra#139): set by the first sync that loaded bitcoind's whole mempool.
+    synced: bool,
     // stats
     vsize: Gauge,
     count: Gauge,
@@ -134,6 +136,7 @@ impl Mempool {
             by_funding: Default::default(),
             by_spending: Default::default(),
             fees: FeeHistogram::default(),
+            synced: false,
             vsize: metrics.gauge(
                 "mempool_txs_vsize",
                 "Total vsize of mempool transactions (in bytes)",
@@ -145,6 +148,13 @@ impl Mempool {
                 "fee_rate",
             ),
         }
+    }
+
+    /// Blocknil patch (infra#139): whether a sync has loaded bitcoind's mempool. Until then (it
+    /// is still loading mempool.dat after a restart, or the sync failed) this mempool is partial
+    /// or empty, and the Electrum port stays closed (src/server.rs).
+    pub(crate) fn is_synced(&self) -> bool {
+        self.synced
     }
 
     pub(crate) fn fees_histogram(&self) -> &FeeHistogram {
@@ -236,6 +246,7 @@ impl Mempool {
         };
 
         self.apply_sync_update(sync_update);
+        self.synced = true;
     }
 
     /// Add a transaction entry to the mempool and update the fee histogram.

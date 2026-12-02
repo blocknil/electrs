@@ -1,8 +1,9 @@
 //! Blocknil patch (infra#139): the Electrum port stays closed until electrs can answer.
 //!
 //! Runs the real `electrs` binary against a fake bitcoind that never lets it finish starting, in
-//! each of the three waits at startup, and checks a client's connect is REFUSED while it waits. Upstream opens the port first, so the connect is accepted and the client then waits
-//! for an answer that does not come until bitcoind is ready: a load balancer in front cannot
+//! each of the four waits at startup, and checks a client's connect is REFUSED while it waits.
+//! Upstream opens the port first, so the connect is accepted and the client then waits for an
+//! answer that does not come until bitcoind is ready: a load balancer in front cannot
 //! tell that from a working server and does not fail over.
 //!
 //! - `warming_up`: bitcoind's warm-up, as Bitcoin Core answers it: REST 503, JSON-RPC -28.
@@ -12,6 +13,9 @@
 //! - `syncing`: bitcoind is ready (RPC answers, blocks = headers), but the first sync can't
 //!   finish (REST `headers` answers 503). electrs is past `Rpc::new`, in the first
 //!   `Rpc::sync`: binding straight after `Rpc::new` would open the port here.
+//! - `loading_mempool`: bitcoind is ready and the index syncs (regtest's genesis block), but
+//!   `getmempoolinfo` says `loaded: false` (bitcoind still reading mempool.dat). Opening the port
+//!   here would serve wallets without their unconfirmed transactions.
 //!
 //! That the port does open once bitcoind is ready is checked against a real bitcoind by
 //! `contrib/regtest_smoke.py`, which connects as soon as electrs serves.
@@ -34,11 +38,13 @@ enum Mode {
     WarmingUp,
     CatchingUp,
     Syncing,
+    LoadingMempool,
 }
 
 /// Requests the fake has answered in the state under test: REST calls while warming up,
-/// `getblockchaininfo` calls while catching up, REST `headers` calls while syncing. Two of them
-/// mean electrs is in its retry loop.
+/// `getblockchaininfo` calls while catching up, REST `headers` calls while syncing,
+/// `getmempoolinfo` calls while loading the mempool. Two of them mean electrs is in its retry
+/// loop.
 type Polls = Arc<AtomicUsize>;
 
 fn fake_bitcoind(mode: Mode) -> (SocketAddr, Polls) {
@@ -78,13 +84,14 @@ fn answer(stream: TcpStream, mode: Mode, polls: &AtomicUsize) {
 
     let (status, payload) = if request_line.starts_with("POST") {
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let (status, result, error) = match mode {
-            Mode::WarmingUp => {
+        let method = request["method"].as_str().unwrap_or("");
+        let ok = |result| (200, result, serde_json::Value::Null);
+        let (status, result, error) = match (mode, method) {
+            (Mode::WarmingUp, _) => {
                 let error = serde_json::json!({"code": -28, "message": "Loading block index…"});
                 (500, serde_json::Value::Null, error)
             }
-            Mode::CatchingUp | Mode::Syncing => {
-                assert_eq!(request["method"], "getblockchaininfo");
+            (_, "getblockchaininfo") => {
                 let headers = match mode {
                     Mode::CatchingUp => {
                         polls.fetch_add(1, Ordering::SeqCst);
@@ -92,10 +99,17 @@ fn answer(stream: TcpStream, mode: Mode, polls: &AtomicUsize) {
                     }
                     _ => 0, // ready
                 };
-                let info = serde_json::json!({
+                ok(serde_json::json!({
                     "blocks": 0, "headers": headers, "initialblockdownload": false, "pruned": false,
-                });
-                (200, info, serde_json::Value::Null)
+                }))
+            }
+            (Mode::LoadingMempool, "getmempoolinfo") => {
+                polls.fetch_add(1, Ordering::SeqCst);
+                ok(serde_json::json!({"loaded": false, "size": 0}))
+            }
+            _ => {
+                let error = serde_json::json!({"code": -32601, "message": "Method not found"});
+                (500, serde_json::Value::Null, error)
             }
         };
         let response = serde_json::json!({"result": result, "error": error, "id": request["id"]});
@@ -113,7 +127,7 @@ fn answer(stream: TcpStream, mode: Mode, polls: &AtomicUsize) {
                 polls.fetch_add(1, Ordering::SeqCst);
                 (503, b"Service temporarily unavailable\r\n".to_vec())
             }
-            Mode::CatchingUp | Mode::Syncing => (200, rest(&path)),
+            _ => (200, rest(&path)),
         }
     };
     let mut stream = stream;
@@ -126,16 +140,19 @@ fn answer(stream: TcpStream, mode: Mode, polls: &AtomicUsize) {
     let _ = stream.write_all(&payload);
 }
 
-/// The REST answers `IndexedChain::open` checks: regtest's genesis block, by height and by hash.
+/// A chain of regtest's genesis block alone: what `IndexedChain::open` checks, and what the sync
+/// reads to index it.
 fn rest(path: &str) -> Vec<u8> {
     let genesis = genesis_block(Network::Regtest);
     let block = serialize(&genesis);
     if path.starts_with("/rest/blockhashbyheight/0.bin") {
         serialize(&genesis.block_hash())
+    } else if path.starts_with("/rest/headers/") {
+        serialize(&genesis.header) // the tip is genesis: nothing after it
     } else if path.starts_with("/rest/block/") {
         block
     } else if path.starts_with("/rest/spenttxouts/") {
-        vec![0] // not parsed when the index is opened
+        vec![1, 0] // one transaction (the coinbase), spending nothing
     } else if path.starts_with("/rest/blockpart/") {
         block // asked for offset 0 and the whole block
     } else {
@@ -181,6 +198,8 @@ fn refuses_while(mode: Mode) {
             .arg("--cookie-file")
             .arg(&cookie)
             .args(["--log-filters", "INFO"])
+            // the mempool is retried once per wait (default 10 s)
+            .args(["--wait-duration-secs", "1"])
             .arg("--daemon-rpc-addr")
             .arg(daemon_addr.to_string())
             .arg("--electrum-rpc-addr")
@@ -241,4 +260,9 @@ fn port_is_closed_while_bitcoind_catches_up() {
 #[test]
 fn port_is_closed_until_the_first_sync_is_done() {
     refuses_while(Mode::Syncing);
+}
+
+#[test]
+fn port_is_closed_while_bitcoind_loads_its_mempool() {
+    refuses_while(Mode::LoadingMempool);
 }

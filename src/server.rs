@@ -66,7 +66,8 @@ fn serve() -> Result<()> {
 
     let (server_tx, server_rx) = unbounded();
     // Blocknil patch (infra#139): the Electrum port is opened only once electrs can answer,
-    // after `Rpc::new` has reached bitcoind and the first sync has caught up (see below).
+    // after `Rpc::new` has reached bitcoind, the first sync has caught up, and the mempool has
+    // been loaded from bitcoind (unless `ignore_mempool`), see below.
     // Upstream binds it here, first thing: while bitcoind warms up (REST 503, RPC -28) or
     // catches up, `Rpc::new` waits for minutes, and the port accepts connections that get no
     // answer. A load balancer in front (nginx `stream` on the edge) fails over only on a
@@ -104,8 +105,12 @@ fn serve() -> Result<()> {
             }
             break;
         }
-        // Blocknil patch (infra#139): caught up with bitcoind, so open the port now (once).
-        if let Some(server_tx) = server_tx.take_if(|_| !config.disable_electrum_rpc) {
+        // Blocknil patch (infra#139): caught up with bitcoind, so open the port now (once). Not
+        // while bitcoind is still loading its mempool (mempool.dat after a restart): a wallet
+        // would miss its unconfirmed transactions. The sync retries every `wait_duration`.
+        if let Some(server_tx) =
+            server_tx.take_if(|_| !config.disable_electrum_rpc && rpc.mempool_ready())
+        {
             let listener = TcpListener::bind(config.electrum_rpc_addr)?;
             info!("serving Electrum RPC on {}", listener.local_addr()?);
             spawn("accept_loop", || accept_loop(listener, server_tx)); // detach accepting thread

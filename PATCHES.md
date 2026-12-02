@@ -125,30 +125,35 @@ timed-out connect. An accepted connection looks healthy, so during the wait wall
 on this electrs instead of moving to the other one.
 
 **Change** (`src/server.rs`): the listener is bound once, in the main loop, after the first
-sync has caught up, instead of before `Rpc::new`. Until then a connect is refused, and the
-balancer moves the client to the other electrs straight away. electrs 0.8 did the same: it
+sync has caught up *and* the mempool has been loaded from bitcoind, instead of before
+`Rpc::new`. Until then a connect is refused, and the balancer moves the client to the other
+electrs straight away. electrs 0.8 did the same: it
 started its RPC server after the first index update (`RPC::start` in `run_server`). Upstream
 has no issue or PR on it (searched 2026-12-02).
 
-Side effects. The first two need Esra's acceptance in the PR:
+**The mempool** (Esra, 2026-12-02, from the review): after a restart bitcoind loads
+`mempool.dat` for a while, and until it's done `getmempoolinfo` says `loaded: false` and
+electrs's mempool sync skips (`Mempool::sync`). Opening the port then would serve wallets
+with no unconfirmed transactions. So `Mempool` now remembers whether a sync has loaded
+bitcoind's mempool (`is_synced`: set after a successful sync, never cleared), and the port
+also waits for that (`Tracker::mempool_ready`), unless `ignore_mempool` is set. While it
+waits, the main loop syncs once per `wait_duration` (10 s by default), as before. A failing
+`getmempoolinfo` or mempool poll keeps the port closed too, until a sync succeeds.
+
+Side effects, accepted by Esra on 2026-12-02:
 - An address already in use is now reported after the first sync, not at start.
 - With `sync_once` the port is never opened. The option's own help already says it doesn't
   start the Electrum server.
 - With `disable_electrum_rpc`, nothing changes.
 
-"Caught up" means the blocks, not the mempool. The first sync's mempool step
-(`Tracker::sync`) loads what bitcoind has. While bitcoind is still loading `mempool.dat`, that
-is less than the full mempool, so the port can open with a partial or empty mempool, which
-then fills on later syncs. That was so before this change too (upstream answered from the
-same state once its main loop ran). Whether to also wait for bitcoind's mempool `loaded` flag
-(unless `ignore_mempool`) is a question for Esra, raised in the review.
-
 **Test:** `tests/listen_when_ready.rs` runs the binary against a fake bitcoind held in each
-wait: in warm-up (REST 503, RPC -28); behind (`blocks` < `headers`); and ready, but with the
-first sync unable to finish (REST `headers` 503). In each, a connect must be refused while
-electrs is waiting, and electrs must still be waiting afterwards. All three fail on the
-unpatched code ("electrs accepted a connection"). The third also fails if the port is bound
-straight after `Rpc::new`, so it pins the "after the first sync" half.
+wait: in warm-up (REST 503, RPC -28); behind (`blocks` < `headers`); ready, but with the
+first sync unable to finish (REST `headers` 503); and ready and synced (a chain of regtest's
+genesis block), but with the mempool not loaded (`getmempoolinfo` `loaded: false`). In each, a
+connect must be refused while electrs is waiting, and electrs must still be waiting
+afterwards. All four fail on the unpatched code ("electrs accepted a connection"). The third
+also fails if the port is bound straight after `Rpc::new`, and the fourth if the bind doesn't
+wait for the mempool.
 `contrib/regtest_smoke.py` covers the other half against a real bitcoind: it connects as
 soon as electrs serves.
 
@@ -157,8 +162,9 @@ open, so connects are accepted, and every request hangs while the sync blocks on
 After about 100 s of retries (bindex's REST client) electrs exits with an error. Its unit
 restarts it (`Restart=`), and from then on the fix applies: the port stays closed until
 bitcoind is ready. So a bitcoind restart under a running electrs means up to about 100 s of
-hanging clients (measured in the infra#139 review). Where electrs is restarted with bitcoind
-(chain's unit, `PartOf=bitcoind.service`, infra#133), that case doesn't arise.
+hanging clients (measured in the infra#139 review). Where electrs is restarted with bitcoind,
+that case doesn't arise: chain's unit has `PartOf=bitcoind.service` (infra#133), and home's
+gets it as a drop-in (infra#139, `home/electrs-bitcoind.conf` in blocknil/infra).
 
 ## Changes in `vendor/bindex`
 
