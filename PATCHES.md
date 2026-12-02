@@ -169,7 +169,9 @@ restarts it (`Restart=`), and from then on the fix applies: the port stays close
 bitcoind is ready. So a bitcoind restart under a running electrs means up to about 100 s of
 hanging clients (measured in the infra#139 review). Where electrs is restarted with bitcoind,
 that case doesn't arise: chain's unit has `PartOf=bitcoind.service` (infra#133), and home's
-gets it as a drop-in (infra#139, `home/electrs-bitcoind.conf` in blocknil/infra).
+gets it as a drop-in (infra#139, `home/electrs-bitcoind.conf` in blocknil/infra). One gap
+remains on both boxes: after a bitcoind crash, the restart `PartOf=` passes on comes only when
+bitcoind's own `Restart=` fires (`RestartSec=10`), so clients can hang for about 10 s first.
 
 ## Changes in `vendor/bindex`
 
