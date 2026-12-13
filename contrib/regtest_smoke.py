@@ -9,8 +9,9 @@ shape it accepts. It then restarts electrs with ``--index-lookup-limit`` at the 
 history of exactly ``limit`` entries is SERVED) and one below it (the same history is
 ``limit + 1`` candidates and REFUSED), then at 5, and checks that each refusal is a plain
 JSON-RPC error with code 1 and one exact message -- clients may match on it -- that the
-server still answers ``server.ping`` afterwards, that a small address is still served, and
-that the paged method is not affected by the limit.
+server still answers ``server.ping`` afterwards, that a small address is still served,
+that the paged method is not affected by the limit, and that one batch subscribing twice to
+a refused address answers every item and leaves electrs running (romanz/electrs#1324).
 
 Expectations are cross-checked against bitcoind itself (every block's transactions with
 prevouts, ``getblock ... 3``), not against electrs' own other methods, so a change that
@@ -451,6 +452,35 @@ def main():
         ssh_ = scripthash(json.loads(cli("getaddressinfo", small, wallet="miner"))["scriptPubKey"])
         r = c.ok("blockchain.scripthash.get_history", [ssh_])
         check("index_lookup_limit=5 serves a small address", len(r) == 1, r)
+
+        # --- one batch subscribing twice to the refused address (romanz/electrs#1324) ---
+        # The first copy takes the refusal; upstream 0.12.1 then panics on the second, which
+        # takes electrs down. The third item, a small address, must still get its status.
+        c = Electrum(e_port)
+        try:
+            batch = c.send([{"jsonrpc": "2.0", "id": 1001 + i,
+                             "method": "blockchain.scripthash.subscribe", "params": [h]}
+                            for i, h in enumerate((sh, sh, ssh_))])
+        except Exception as e:  # the connection dropped: no answer at all
+            batch = repr(e)
+        by_id = {b.get("id"): b for b in batch} if isinstance(batch, list) else {}
+        check("duplicate subscribe batch is answered (3 items)", len(by_id) == 3, batch)
+        if len(by_id) == 3:
+            check("duplicate subscribe: the first copy is refused: code 1, exact message",
+                  refused(by_id[1001], 5), by_id[1001])
+            e2 = by_id[1002].get("error") or {}
+            check("duplicate subscribe: the second copy is an error, not a crash",
+                  e2.get("code") == 1 and e2.get("message") == "missing scripthash status",
+                  by_id[1002])
+            check("duplicate subscribe: the small address still gets its status",
+                  isinstance(by_id[1003].get("result"), str), by_id[1003])
+        time.sleep(1)  # a panicking server needs a moment to exit
+        try:
+            pong = Electrum(e_port).ok("server.ping") is None
+        except Exception as e:
+            pong = False
+        check("server answers after the duplicate subscribe batch", pong)
+        alive(electrs, "electrs after the duplicate subscribe batch")
     finally:
         if electrs:
             electrs.terminate()

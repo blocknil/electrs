@@ -450,9 +450,14 @@ impl Rpc {
             let statushash = match client.scripthashes.entry(*scripthash) {
                 Entry::Occupied(e) => e.get().statushash(),
                 Entry::Vacant(e) => {
+                    // Blocknil patch (romanz/electrs#1324, open upstream): a batch can hold the
+                    // same script hash twice. If its status failed (for us, an
+                    // `index_lookup_limit` refusal), the first copy took the error out of
+                    // `results` and inserted nothing, so the second finds no entry. Upstream
+                    // panics here, which takes the server down; answer that item with an error.
                     let status = results
                         .remove(scripthash)
-                        .expect("missing scripthash status")?; // return an error for failed subscriptions
+                        .ok_or_else(|| anyhow::anyhow!("missing scripthash status"))??; // return an error for failed subscriptions
                     e.insert(status).statushash()
                 }
             };
