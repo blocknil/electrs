@@ -17,6 +17,7 @@ use crate::{
     reload::Reloader,
     signals::ExitError,
     thread::spawn,
+    tracker::ChainSync,
 };
 
 struct Peer {
@@ -103,24 +104,47 @@ fn serve() -> Result<()> {
     }
     let reload_done = reloader.as_ref().map_or_else(never, Reloader::done);
     let mut mempool_update = None; // fetched, not applied yet
+    let mut reorg = false; // the mempool doesn't have the transactions a reorg returned to it yet
 
     let mut peers = HashMap::<usize, Peer>::new();
     loop {
         // initial sync and compaction may take a few hours
-        while server_rx.is_empty() {
-            let done =
+        while server_rx.is_empty() || reorg {
+            let ChainSync { done, reorg: found } =
                 duration.observe_duration("sync", || rpc.sync_chain().context("sync failed"))?; // sync a batch of blocks
+            if let Some(reloader) = reloader.as_mut().filter(|_| found && rpc.mempool_ready()) {
+                // Transactions of the stale blocks are unconfirmed again, but not in the mempool
+                // here. Until they are, wallets would see them vanish. So this once, no request is
+                // served before a reload, as upstream does for every reload. One fetched, or being
+                // fetched, on the other thread may predate the reorg.
+                reorg = true;
+                mempool_update = None;
+                reloader.discard_running();
+            }
             if done {
+                if reorg && mempool_update.is_none() {
+                    mempool_update =
+                        duration.observe_duration("mempool_reload", || rpc.fetch_mempool_update());
+                    if mempool_update.is_some() {
+                        continue; // a block may have come meanwhile: sync again, then apply
+                    }
+                    // Failed: serve one batch of requests, then try again, as upstream does. No
+                    // answer at all would be worse while bitcoind's mempool can't be reached.
+                }
                 // Only now, with every block up to the tip indexed: a transaction that a block
                 // took out of bitcoind's mempool before the fetch is already confirmed here, so
                 // it can't be missing from both.
                 if let Some(update) = mempool_update.take() {
                     rpc.apply_mempool_update(update);
+                    reorg = false;
                 }
             } else if let Some(reloader) = &mut reloader {
                 reloader.request_now(); // a new block changes the mempool too
             }
-            peers = duration.observe_duration("notify", || notify_peers(&rpc, peers)); // peers are disconnected on error
+            if done || !reorg {
+                peers = duration.observe_duration("notify", || notify_peers(&rpc, peers));
+                // peers are disconnected on error
+            }
             if !done {
                 continue; // more blocks to sync
             }
@@ -140,7 +164,8 @@ fn serve() -> Result<()> {
             spawn("accept_loop", || accept_loop(listener, server_tx)); // detach accepting thread
         }
         let mut timeout = config.wait_duration;
-        if let Some(reloader) = &mut reloader {
+        // while `reorg` is set the reload is tried above, not on the other thread
+        if let Some(reloader) = reloader.as_mut().filter(|_| !reorg) {
             if mempool_update.is_none() {
                 reloader.start_if_due(|| rpc.mempool_txids())?;
             }

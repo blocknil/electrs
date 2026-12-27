@@ -134,8 +134,8 @@ has no issue or PR on it (searched 2026-12-02).
 
 **The mempool** (Esra, 2026-12-02, from the review): after a restart bitcoind loads
 `mempool.dat` for a while, and until it's done `getmempoolinfo` says `loaded: false` and
-electrs's mempool sync skips (now in `MempoolSyncUpdate::poll`). Opening the port then would serve wallets
-with no unconfirmed transactions. So `Mempool` now remembers whether a sync has loaded
+electrs's mempool sync skips (now in `MempoolSyncUpdate::poll`). Opening the port then would serve
+wallets with no unconfirmed transactions. So `Mempool` now remembers whether a sync has loaded
 bitcoind's mempool (`is_synced`: set after a successful sync, never cleared), and the port
 also waits for that (`Tracker::mempool_ready`), unless `ignore_mempool` is set. While it
 waits, the mempool is tried once per `wait_duration` (10 s by default), as before. A failing
@@ -187,8 +187,9 @@ after the other waited half a minute.
 split is that of upstream PR https://github.com/romanz/electrs/pull/970 (open since 2023), and so is
 adding a broadcast transaction at once. What differs from it is marked (+) below.
 
-- **Block sync stays on the main loop**, before every apply as well. It takes a few ms when there
-  is no new block, because bitcoind answers it from the chain, not the mempool.
+- **Block sync stays on the main loop**, before every apply as well. With no new block it usually
+  takes under a millisecond, since bitcoind answers it from the chain. It can still be held up by a
+  reload, see "Not covered".
 - **A connection of its own (+).** `Daemon` answers one call at a time. On a shared one,
   `estimatefee`, `get_merkle` or a broadcast would still wait for the whole reload.
 - **When.** The triggers are upstream's: a batch of requests, a signal, or `wait_duration` without
@@ -202,6 +203,16 @@ adding a broadcast transaction at once. What differs from it is marked (+) below
   gap: the transaction disappeared until the next sync, up to `wait_duration`.) Older: it still has
   them. So a script hash's mempool entries skip what its confirmed ones have (`src/status.rs`), and
   no transaction is listed twice or goes back to unconfirmed.
+- **A reload and a reorg (+).** A reorg makes the stale blocks' transactions unconfirmed again. They
+  have left the mempool here, so until the next reload they would be in neither place, and a wallet
+  would see them vanish. So on a reorg, and only then, the main loop reloads the mempool itself, as
+  upstream does every time, and answers no request and sends no notification until that is applied.
+  A reload running on the thread is not waited for, and its result is thrown away: its list may
+  predate the reorg. This is the one case with two at a time. If the main loop's reload fails, one
+  batch of requests is served before the next try, as upstream does, so for that time answers can
+  lack those transactions, as upstream's do. Holding all answers back until it works would turn a
+  bitcoind problem into a dead server. A reorg is noticed when the previous tip is gone from the
+  chain, whatever the length of the new one. The main loop finishes this reload before it exits.
 - **A client's own broadcast** (also `broadcast_package`) is added to the mempool as soon as
   bitcoind has accepted it, with its fee and size from `getmempoolentry`, before any further
   request is handled. What it replaces is removed with all descendants (+), as bitcoind did:
@@ -221,14 +232,25 @@ makes `getrawmempool` take 2 s:
 
 | median (max) | before | after |
 |---|---|---|
-| `server.ping` | 1.98 s (2.01 s, n=25) | 0.2 ms (1.1 ms, n=500) |
-| 20 pings in one JSON batch | 1.97 s (2.00 s, n=10) | 0.6 ms (1.8 ms, n=100) |
-| connect and 3 calls | 5.98 s (6.02 s, n=7) | 2.2 ms (12 ms, n=200) |
-| wallet start: 14 round trips, 40 addresses | 28.1 s (28.1 s, n=2) | 10 ms (17 ms, n=100) |
-| own broadcast, until the next `get_history` shows it | 4.04 s (4.11 s, n=10) | 88 ms (165 ms, n=10; nearly all of it `sendrawtransaction`) |
-| foreign transaction, until its notification, another client pinging | 2.9 s (4.0 s, n=36) | 4.1 s (6.1 s, n=36) |
-| the same on an idle server | 7.7 s (13.6 s, n=32) | 7.8 s (13.8 s, n=32) |
-| reorg, until its transaction is unconfirmed again | 2.0 s (2.1 s, n=5) | 2.1 s (2.1 s, n=5) |
+| `server.ping` | 1.98 s (2.01 s, n=25) | 0.2 ms (1.8 ms, n=500) |
+| 20 pings in one JSON batch | 1.97 s (1.99 s, n=10) | 0.3 ms (2.1 ms, n=100) |
+| connect and 3 calls | 5.98 s (6.01 s, n=7) | 1.6 ms (5.9 ms, n=200) |
+| wallet start: 14 round trips, 40 addresses | 28.1 s (28.1 s, n=2) | 11 ms (16 ms, n=100) |
+| own broadcast, until the next `get_history` shows it | 4.05 s (4.14 s, n=10) | 84 ms (158 ms, n=10; nearly all of it `sendrawtransaction`) |
+| foreign transaction, until its notification, another client pinging | 3.0 s (4.1 s, n=36) | 4.4 s (6.1 s, n=36) |
+| the same on an idle server | 6.6 s (13.6 s, n=56) | 7.8 s (13.8 s, n=56) |
+| reorg, one client: until its transaction is unconfirmed again | 2.0 s (2.1 s, n=5) | 2.0 s (2.2 s, n=5) |
+
+On the idle server the two should be alike, 2-14 s, since the cycle is the same (a 2 s reload every
+12 s). The difference is about 1.5 standard errors.
+
+Wrong answers around a block, with one client asking for the history all the time and four others
+pinging, 5 rounds each. "First version" is this patch without the reload for a reorg:
+
+| | before | first version | after |
+|---|---|---|---|
+| reorg: the transaction is in neither place | 1 answer in 1 round, else none | for 2.0-2.9 s in all 5 | none |
+| replaced by a transaction first seen in a block: both listed | 1 answer in 2 rounds, else none | for 2.0-3.2 s in all 5 | for 2.0-3.6 s in all 5 |
 
 The main loop's own share of a reload was measured apart, on 168,000 synthetic transactions: 3 ms to
 copy the txids at its start, 3 ms to apply 1,000 new and 1,000 removed ones at its end.
@@ -236,24 +258,42 @@ copy the txids at its start, 3 ms to apply 1,000 new and 1,000 removed ones at i
 What clients can notice:
 - Someone else's transaction appears later on a busy server, by the pause: at worst after three
   reload times instead of two. On an idle server nothing changes.
-- A transaction that a confirmed one replaced, or that a reorg returned to the mempool, needs a
-  reload that starts after the block. If one is running already, that is up to two reload times
-  instead of one.
+- **A replacement that electrs first sees in a block.** Until a reload that started after the block
+  is applied, the replaced version stays listed as unconfirmed beside the confirmed one, and an
+  address that both pay has both amounts in its balance (one confirmed, one unconfirmed). That
+  lasts one to two reload times: 2-4 s with a 2 s reload. Before, a polling client got at most a
+  single such answer, because the next one waited for the reload. It doesn't happen when electrs
+  had the replacement in its mempool before the block.
+- After a reorg every request waits for one reload, as every request did before.
 - In a rare case an own transaction can drop out for one reload: bitcoind had evicted it, and the
   client broadcasts it again while a reload is running whose list was made before.
 - With `sync_once`, electrs exits without loading the mempool first.
 
-Not covered: requests that need bitcoind's mempool themselves (`transaction.broadcast`,
-`transaction.get` of an unconfirmed transaction, `estimatefee`) wait while bitcoind holds its
-mempool lock to build the list, and every client waits with them, since the main loop makes these
-calls. The proxy doesn't show that: it delays `getrawmempool` alone.
+Not covered: requests can still stall for a moment while bitcoind builds the list, all of them, not
+only those that need its mempool. Measured with a real mempool of 168,000 transactions in regtest,
+where the list took 193 ms (median), and 10 new transactions a second: `server.ping` took 0.2 ms at
+the median, 80 ms at p99 and 102 ms at most (n=1753; without new transactions at most 15 ms,
+n=2005; before, 280 ms at the median). Another run, with a list of 244 ms, had a maximum of 133 ms.
+Asked directly, bitcoind's REST headers took up to 155 ms under both loads together, and at most
+4 ms under either alone. The likely cause, not proven: a transaction coming in holds bitcoind's
+`cs_main` while it waits for the mempool lock, which the list holds, and the block sync after each
+batch needs `cs_main`. Requests that use the mempool themselves (`transaction.broadcast`,
+`transaction.get` of an unconfirmed transaction, `estimatefee`) wait for its lock directly, and all
+clients with them, since the main loop makes these calls: a broadcast and the next `get_history`
+took up to 190 ms there. Where the list takes seconds, expect stalls to grow with it. The proxy
+shows none of this: it delays `getrawmempool` alone.
 
 **Test:** `contrib/regtest_smoke.py` ends with electrs behind that proxy: latency (`server.ping`, and
 calls that go to bitcoind), the pause, one reload at a time, an own broadcast, a fee bump and a
 package during a reload, a foreign transaction's notification, a block during a reload (list older
-and newer), a reorg, failing reloads and the recovery, shutdown during a reload, the port gate of
-section 3, `ignore_mempool` and `sync_once`. On the unpatched code the latency checks, the pause,
-the newer list, requests during failing reloads and the quick shutdown fail. Unit tests cover the
+and newer), a new block skipping the pause, failing reloads and the recovery, shutdown during a
+reload, the port gate of section 3, `ignore_mempool` and `sync_once`. Reorgs run with other clients
+busy (new chain longer, as long, shorter, 1 and 3 blocks deep, during a reload, with a failing
+reload): the transaction must be in every answer. With requests always waiting in the queue, an own
+broadcast must be in the next answer for a subscribed address, and a transaction being mined in
+every answer. On the unpatched code the latency checks, the pause, the newer list, requests during
+failing reloads and the quick shutdown fail, and most reorg checks, because it also notifies
+subscribers of a history without the transaction. Unit tests cover the
 schedule (`src/reload.rs`) and what a broadcast does to the mempool and to a running reload
 (`src/mempool.rs`).
 

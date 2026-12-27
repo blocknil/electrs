@@ -12,6 +12,14 @@ use crate::{
     status::{Balance, ScriptHashStatus, UnspentEntry},
 };
 
+/// What `Tracker::sync_chain` found.
+pub(crate) struct ChainSync {
+    /// No new blocks: the index is at bitcoind's tip.
+    pub(crate) done: bool,
+    /// The previous tip isn't in the chain any more.
+    pub(crate) reorg: bool,
+}
+
 /// Electrum protocol subscriptions' tracker
 pub struct Tracker {
     index: IndexedChain,
@@ -68,12 +76,20 @@ impl Tracker {
         status.get_unspent()
     }
 
-    /// Index a batch of new blocks. Returns true if there were none. The mempool is reloaded
-    /// apart from it (Blocknil patch, src/reload.rs).
-    pub(crate) fn sync_chain(&mut self, exit_flag: &ExitFlag) -> Result<bool> {
+    /// Index a batch of new blocks. The mempool is reloaded apart from it (Blocknil patch,
+    /// src/reload.rs).
+    pub(crate) fn sync_chain(&mut self, exit_flag: &ExitFlag) -> Result<ChainSync> {
         exit_flag.poll()?;
+        let headers = self.index.headers();
+        let old_tip = headers.tip_height().map(|h| (headers.tip_hash(), h));
         let stats = self.index.sync(1000)?;
-        Ok(stats.indexed_blocks == 0)
+        // Stale blocks are dropped from the tip down, so if any was, the tip was. It is missing
+        // then, whether the new chain is longer, as long, or shorter.
+        let headers = self.index.headers();
+        Ok(ChainSync {
+            done: stats.indexed_blocks == 0,
+            reorg: old_tip.is_some_and(|(hash, h)| headers.get_header(hash, h).is_err()),
+        })
     }
 
     pub(crate) fn mempool(&self) -> &Mempool {

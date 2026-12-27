@@ -25,7 +25,7 @@ use crate::{
     metrics::{self, Histogram, Metrics},
     signals::Signal,
     status::ScriptHashStatus,
-    tracker::Tracker,
+    tracker::{ChainSync, Tracker},
 };
 
 const PROTOCOL_VERSION: &str = "1.4";
@@ -232,8 +232,16 @@ impl Rpc {
         &self.signal
     }
 
-    pub fn sync_chain(&mut self) -> Result<bool> {
+    pub(crate) fn sync_chain(&mut self) -> Result<ChainSync> {
         self.tracker.sync_chain(self.signal.exit_flag())
+    }
+
+    /// Blocknil patch: fetch a mempool update on this thread, as upstream always does. Only for a
+    /// reorg (src/server.rs).
+    pub(crate) fn fetch_mempool_update(&self) -> Option<MempoolSyncUpdate> {
+        MempoolSyncUpdate::poll(&self.daemon, self.mempool_txids(), self.signal.exit_flag())
+            .map_err(|e| warn!("mempool sync failed: {}", e))
+            .ok()
     }
 
     pub(crate) fn mempool_txids(&self) -> HashSet<Txid> {

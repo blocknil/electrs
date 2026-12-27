@@ -193,6 +193,10 @@ class SlowProxy:
     ``snapshot`` says when bitcoind is asked for the list: "first" (then the answer is held back, so
     it's old by the time electrs has it) or "last". With ``fail`` the connection is dropped instead of
     an answer. Idle JSON-RPC connections are closed after a second, as bitcoind does after 30.
+
+    ``hold_rest`` (an event) makes electrs's questions about blocks wait while it's cleared, so several
+    changes of the chain look like one. ``rest_delay`` holds those answers back, so requests queue up
+    in electrs meanwhile. ``before_list`` is called right before bitcoind is asked for the list.
     """
 
     def __init__(self, target_port, delay=2.0):
@@ -200,6 +204,8 @@ class SlowProxy:
         self.lock = threading.Lock()
         self.running = self.most_running = self.started = self.finished = 0
         self.busy = 0.0  # seconds with a getrawmempool running
+        self.hold_rest, self.rest_delay, self.before_list = threading.Event(), 0, None
+        self.hold_rest.set()
         proxy = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -217,6 +223,7 @@ class SlowProxy:
                 super().finish()
 
             def do_GET(self):
+                proxy.hold_rest.wait(30)
                 self.forward()
 
             def do_POST(self):
@@ -248,6 +255,8 @@ class SlowProxy:
                         self.close_connection = True
                     else:
                         self.wfile.write(answer)
+                if body is None:
+                    time.sleep(proxy.rest_delay)
                 if body is None or b'"getrawmempool"' not in body:
                     self.wfile.write(answer)
                 return send
@@ -277,6 +286,8 @@ class SlowProxy:
                 time.sleep(self.delay)
             else:
                 time.sleep(self.delay)
+                if self.before_list:
+                    self.before_list()
                 send = ask()
         finally:
             with self.lock:
@@ -527,15 +538,188 @@ def background_reload_checks(node, start_electrs, e_port, electrs_log, mine):
               statuses == [confirmed], statuses)
         proxy.snapshot = "first"
 
-        # --- a reorg takes the block back: the transaction is unconfirmed again ---
+        check("slow mempool: never two reloads at a time", proxy.most_running == 1)
+
+        # --- reorgs: the block's transactions are unconfirmed again ---
+        # Other clients keep electrs busy. The transaction must be in every answer, exactly once.
+        def reorg(depth, new_blocks, during_reload=False):
+            addr, sh = new_address()
+            sub = Electrum(e_port)
+            sub.ok("blockchain.scripthash.subscribe", [sh])
+            txid = cli("sendtoaddress", addr, "0.1", wallet="miner")
+            private.append(txid)
+            eventually(lambda: heights(c, sh, txid) == [0], 15)
+            if during_reload:
+                # A reload that knows the transaction, with a list from after its block: it would
+                # remove it. The block makes one start at once.
+                proxy.wait_finished()
+            old = int(cli("getblockcount"))
+            cli("generatetoaddress", depth, mine)
+            if during_reload:
+                proxy.wait_started()
+            eventually(lambda: heights(c, sh, txid) == [old + 1], 15)
+            if not during_reload:
+                time.sleep(4.5)  # the mempool here has forgotten it
+            sub.ok("server.ping")
+            sub.notes.clear()
+
+            def change():
+                proxy.hold_rest.clear()
+                cli("invalidateblock", cli("getblockhash", old + 1))
+                for _ in range(new_blocks):
+                    cli("generateblock", mine, "[]")
+                proxy.hold_rest.set()
+            changer = threading.Thread(target=change)
+            changer.start()
+            seen = watch(c, sh, txid, 8)
+            changer.join()
+            sub.listen(0.5)
+            statuses = [n["params"][1] for n in sub.notes if n["params"][0] == sh]
+            sub.close()
+            cli("generatetoaddress", 1, mine)
+            unconfirmed = hashlib.sha256(f"{txid}:0:".encode()).hexdigest()
+            # the first answer can be from after the reorg already
+            ok = seen in ([[old + 1], [0]], [[0]]) and statuses == [unconfirmed]
+            return ok, (seen, statuses)
+
+        busy_stop = threading.Event()
+
+        def busy():
+            x = Electrum(e_port)
+            while not busy_stop.is_set():
+                x.ok("server.ping")
+                time.sleep(0.03)
+            x.close()
+        others = [threading.Thread(target=busy) for _ in range(4)]
+        for t in others:
+            t.start()
+        for name, args in (("longer", (1, 2)), ("as long", (1, 1)), ("shorter", (1, 0)),
+                           ("longer, 3 blocks deep", (3, 4)), ("shorter, 3 blocks deep", (3, 1)),
+                           ("longer, during a reload", (1, 2, True))):
+            ok, detail = reorg(*args)
+            check(f"slow mempool: reorg, new chain {name}: the transaction is in every answer", ok,
+                  detail)
+
+        # The reload after a reorg fails: requests are answered between the tries (as slowly as
+        # upstream answered every one), and it's right as soon as a try works.
+        proxy.delay = 0.3
+        addr, sh = new_address()
+        txid = cli("sendtoaddress", addr, "0.1", wallet="miner")
+        private.append(txid)
+        cli("generatetoaddress", 1, mine)
+        height = int(cli("getblockcount"))
+        eventually(lambda: heights(c, sh, txid) == [height], 15)
+        time.sleep(1)
+        proxy.fail = True
         cli("invalidateblock", cli("getblockhash", height))
-        for _ in range(2):
-            cli("generateblock", mine, "[]")
+        cli("generateblock", mine, "[]")
+        slowest, end = 0, time.monotonic() + 1
+        while time.monotonic() < end:
+            slowest = max(slowest, timed(lambda: c.ok("server.ping"))[0])
+        proxy.most_running, end = 0, time.monotonic() + 3  # the one from before the reorg is done
+        while time.monotonic() < end:
+            slowest = max(slowest, timed(lambda: c.ok("server.ping"))[0])
+        check("slow mempool: and only the main loop tries", proxy.most_running == 1)
+        tries = proxy.started
+        c.ok("server.ping")
+        c.ok("server.ping")
+        check("slow mempool: requests are answered while the reload after a reorg fails",
+              slowest < 2 and proxy.started > tries, f"max={slowest * 1000:.0f} ms")
+        proxy.fail = False
+        c.ok("server.ping")  # may have been let in before the first try that works
+        check("slow mempool: the next answer after it works is right", heights(c, sh, txid) == [0])
+        seen = watch(c, sh, txid, 2)
+        check("slow mempool: and stays right", seen == [[0]], seen)
+        pings = [timed(lambda: c.ok("server.ping"))[0] for _ in range(20)]
+        check("slow mempool: requests are fast again after the reorgs", max(pings) < 0.2,
+              f"max={max(pings) * 1000:.1f} ms")
+        busy_stop.set()
+        for t in others:
+            t.join()
+        proxy.delay = 2.0
+        # A reorg doesn't wait for a reload that is running on the other thread: two at a time, here
+        # only. Below it's strict again.
+        check("slow mempool: a reorg's own reload is the only second one", proxy.most_running <= 2)
+        proxy.wait_finished()
+        time.sleep(0.1)
+        proxy.most_running = 0
+
+        # --- a new block doesn't wait for the pause ---
+        proxy.wait_finished()
+        cli("generatetoaddress", 1, mine)
         os.kill(electrs.pid, signal.SIGUSR1)  # look for blocks now
-        took = eventually(lambda: c.ok("blockchain.headers.subscribe")["height"] == height + 1
-                          and heights(c, sh, txid) == [0], 15)
-        check("slow mempool: a reorg makes the transaction unconfirmed again", took is not None,
-              took and f"{took:.1f} s")
+        took, _ = timed(proxy.wait_started)
+        check("slow mempool: a new block starts a reload at once", took < 1, f"{took - 0.2:.2f} s")
+
+        # --- the queue is never empty: what happens between two requests must not show ---
+        # Each connection has 20 requests waiting, and each look for blocks takes 0.2 s.
+        def flood():
+            with socket.create_connection(("127.0.0.1", e_port)) as s:
+                f = s.makefile("rb")
+                line = b'{"jsonrpc":"2.0","id":1,"method":"server.ping","params":[]}\n'
+                s.sendall(line * 20)
+                while not flood_stop.is_set():
+                    f.readline()
+                    s.sendall(line)
+        flood_stop = threading.Event()
+        proxy.delay, proxy.snapshot = 0.3, "last"
+        others = [threading.Thread(target=flood) for _ in range(6)]
+        for t in others:
+            t.start()
+        missed = 0
+        for _ in range(10):
+            addr, sh = new_address()
+            c.ok("blockchain.scripthash.subscribe", [sh])
+            c.ok("blockchain.transaction.broadcast", [signed_payment(addr, 0.01)])
+            missed += c.ok("blockchain.scripthash.get_history", [sh]) == []
+        check("busy server: a subscribed address shows the own broadcast in the next request",
+              missed == 0, f"missing {missed} of 10 times")
+
+        # A block right before the list: the list lacks its transaction, and the look for blocks that
+        # is under way doesn't find it. (Not subscribed, so each answer is made from scratch.)
+        def mine_once():
+            proxy.before_list = None
+            cli("generatetoaddress", 1, mine)
+            mined.set()
+        proxy.rest_delay = 0.2
+        missed = 0
+        for _ in range(10):
+            addr, sh = new_address()
+            txid = cli("sendtoaddress", addr, "0.1", wallet="miner")
+            private.append(txid)
+            eventually(lambda: heights(c, sh, txid) == [0], 15)
+            mined = threading.Event()
+            proxy.before_list = mine_once
+            mined.wait(15)
+            missed += [] in watch(c, sh, txid, 1)
+        check("busy server: a transaction isn't missing between mempool and block", missed == 0,
+              f"missing in {missed} of 10 rounds")
+
+        # The same for the reload after a reorg: a new block confirms the transaction again, right
+        # before the list.
+        missed = 0
+        for _ in range(5):
+            addr, sh = new_address()
+            txid = cli("sendtoaddress", addr, "0.1", wallet="miner")
+            private.append(txid)
+            cli("generatetoaddress", 1, mine)
+            height = int(cli("getblockcount"))
+            eventually(lambda: heights(c, sh, txid) == [height], 15)
+            time.sleep(2)  # the mempool here has forgotten it
+            proxy.hold_rest.clear()
+            time.sleep(1)  # a reload on the other thread is done, and none starts
+            cli("invalidateblock", cli("getblockhash", height))
+            mined = threading.Event()
+            proxy.before_list = mine_once
+            proxy.hold_rest.set()
+            seen = watch(c, sh, txid, 3)
+            missed += not mined.is_set() or [] in seen or seen[-1] != [height]
+        check("busy server: nor when a block comes during the reload after a reorg", missed == 0,
+              f"missing in {missed} of 5 rounds")
+        flood_stop.set()
+        for t in others:
+            t.join()
+        proxy.delay, proxy.snapshot, proxy.rest_delay = 2.0, "first", 0
 
         # --- bitcoind fails during a reload, then recovers ---
         c.ok("server.ping")

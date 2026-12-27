@@ -92,6 +92,7 @@ pub(crate) struct Reloader {
     schedule: Schedule,
     start_tx: Sender<HashSet<Txid>>,
     done_rx: Receiver<ReloadResult>,
+    discard: bool, // the running reload's result
 }
 
 impl Reloader {
@@ -114,6 +115,7 @@ impl Reloader {
             schedule: Schedule::new(wait_duration, Instant::now()),
             start_tx,
             done_rx,
+            discard: false,
         }
     }
 
@@ -130,6 +132,11 @@ impl Reloader {
     /// The same, without the pause: the chain has changed.
     pub(crate) fn request_now(&mut self) {
         self.schedule.request_now();
+    }
+
+    /// Don't use the running reload's result, if there is one: its list may predate a reorg.
+    pub(crate) fn discard_running(&mut self) {
+        self.discard = self.schedule.started.is_some();
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -154,7 +161,10 @@ impl Reloader {
     ) -> Result<(Option<MempoolSyncUpdate>, Duration)> {
         let result = result.context("mempool reload thread stopped")?;
         let took = self.schedule.finished(Instant::now());
-        let update = result.map_err(|e| warn!("mempool sync failed: {}", e)).ok();
+        let mut update = result.map_err(|e| warn!("mempool sync failed: {}", e)).ok();
+        if std::mem::take(&mut self.discard) {
+            update = None;
+        }
         Ok((update, took))
     }
 }
