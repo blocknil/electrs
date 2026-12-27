@@ -10,20 +10,22 @@ use rayon::prelude::*;
 use serde_derive::Deserialize;
 use serde_json::{self, json, Value};
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fmt;
 use std::iter::FromIterator;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::Mutex;
 
 use crate::{
     config::{Config, ELECTRS_VERSION},
     daemon::{extract_bitcoind_error, Daemon},
+    mempool::{self, MempoolSyncUpdate},
     merkle::Proof,
     metrics::{self, Histogram, Metrics},
     signals::Signal,
     status::ScriptHashStatus,
-    tracker::Tracker,
+    tracker::{ChainSync, Tracker},
 };
 
 const PROTOCOL_VERSION: &str = "1.4";
@@ -195,6 +197,8 @@ pub struct Rpc {
     tracker: Tracker,
     rpc_duration: Histogram,
     daemon: Daemon,
+    /// Blocknil patch: accepted by bitcoind, not in `tracker`'s mempool yet.
+    broadcasts: Mutex<Vec<mempool::Entry>>,
     signal: Signal,
     banner: String,
     addr: SocketAddr,
@@ -217,6 +221,7 @@ impl Rpc {
             tracker,
             rpc_duration,
             daemon,
+            broadcasts: Mutex::default(),
             signal,
             banner: config.server_banner.clone(),
             addr: config.electrum_rpc_addr,
@@ -227,8 +232,52 @@ impl Rpc {
         &self.signal
     }
 
-    pub fn sync(&mut self) -> Result<bool> {
-        self.tracker.sync(&self.daemon, self.signal.exit_flag())
+    pub(crate) fn sync_chain(&mut self) -> Result<ChainSync> {
+        self.tracker.sync_chain(self.signal.exit_flag())
+    }
+
+    /// Blocknil patch: fetch a mempool update on this thread, as upstream always does. Only for a
+    /// reorg (src/server.rs).
+    pub(crate) fn fetch_mempool_update(&self) -> Option<MempoolSyncUpdate> {
+        MempoolSyncUpdate::poll(&self.daemon, self.mempool_txids(), self.signal.exit_flag())
+            .map_err(|e| warn!("mempool sync failed: {}", e))
+            .ok()
+    }
+
+    pub(crate) fn mempool_txids(&self) -> HashSet<Txid> {
+        self.tracker.mempool().txids()
+    }
+
+    pub(crate) fn apply_mempool_update(&mut self, update: MempoolSyncUpdate) {
+        self.tracker.mempool_mut().apply_sync_update(update)
+    }
+
+    /// Blocknil patch: add what clients have just broadcast to the mempool. Returns whether there
+    /// was anything. Call it before handling more requests: a wallet expects its next request to
+    /// include its own transaction.
+    pub(crate) fn apply_broadcasts(&mut self) -> bool {
+        let broadcasts = std::mem::take(self.broadcasts.get_mut().unwrap());
+        let any = !broadcasts.is_empty();
+        for entry in broadcasts {
+            self.tracker.mempool_mut().add_broadcast(entry);
+        }
+        any
+    }
+
+    /// Queue a transaction bitcoind has accepted for `apply_broadcasts`. If it has left bitcoind's
+    /// mempool already (or bitcoind fails now), the next block or mempool reload settles it.
+    fn queue_broadcast(&self, tx: Transaction) {
+        if self.tracker.ignore_mempool() {
+            return;
+        }
+        let txid = tx.compute_txid();
+        match self.daemon.get_mempool_entry(&txid) {
+            Ok(entry) => {
+                let entry = mempool::Entry::new(txid, tx, entry);
+                self.broadcasts.lock().unwrap().push(entry);
+            }
+            Err(_) => debug!("no mempool entry for a broadcast transaction"),
+        }
     }
 
     /// Blocknil patch (infra#139): see `Tracker::mempool_ready`.
@@ -467,7 +516,9 @@ impl Rpc {
     }
 
     fn transaction_broadcast(&self, (tx_hex,): &(String,)) -> Result<Value> {
-        let txid = self.daemon.broadcast(&tx_from_hex(tx_hex)?)?;
+        let tx = tx_from_hex(tx_hex)?;
+        let txid = self.daemon.broadcast(&tx)?;
+        self.queue_broadcast(tx);
         Ok(json!(txid))
     }
 
@@ -478,6 +529,8 @@ impl Rpc {
             .map(|s| tx_from_hex(s))
             .collect::<Result<_>>()?;
         let response = self.daemon.submitpackage(&txs)?;
+        // some may have been rejected: those have no mempool entry
+        txs.into_iter().for_each(|tx| self.queue_broadcast(tx));
         if args.verbose() {
             return Ok(response);
         }

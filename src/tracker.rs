@@ -6,12 +6,19 @@ use bindex::{IndexedChain, ScriptHash};
 
 use crate::{
     config::Config,
-    daemon::Daemon,
     mempool::{FeeHistogram, Mempool},
     metrics::Metrics,
     signals::ExitFlag,
     status::{Balance, ScriptHashStatus, UnspentEntry},
 };
+
+/// What `Tracker::sync_chain` found.
+pub(crate) struct ChainSync {
+    /// No new blocks: the index is at bitcoind's tip.
+    pub(crate) done: bool,
+    /// The previous tip isn't in the chain any more.
+    pub(crate) reorg: bool,
+}
 
 /// Electrum protocol subscriptions' tracker
 pub struct Tracker {
@@ -69,15 +76,32 @@ impl Tracker {
         status.get_unspent()
     }
 
-    pub(crate) fn sync(&mut self, daemon: &Daemon, exit_flag: &ExitFlag) -> Result<bool> {
+    /// Index a batch of new blocks. The mempool is reloaded apart from it (Blocknil patch,
+    /// src/reload.rs).
+    pub(crate) fn sync_chain(&mut self, exit_flag: &ExitFlag) -> Result<ChainSync> {
         exit_flag.poll()?;
+        let headers = self.index.headers();
+        let old_tip = headers.tip_height().map(|h| (headers.tip_hash(), h));
         let stats = self.index.sync(1000)?;
-        let done = stats.indexed_blocks == 0;
-        if done && !self.ignore_mempool {
-            self.mempool.sync(daemon, exit_flag);
-            // TODO: double check tip - and retry on diff
-        }
-        Ok(done)
+        // Stale blocks are dropped from the tip down, so if any was, the tip was. It is missing
+        // then, whether the new chain is longer, as long, or shorter.
+        let headers = self.index.headers();
+        Ok(ChainSync {
+            done: stats.indexed_blocks == 0,
+            reorg: old_tip.is_some_and(|(hash, h)| headers.get_header(hash, h).is_err()),
+        })
+    }
+
+    pub(crate) fn mempool(&self) -> &Mempool {
+        &self.mempool
+    }
+
+    pub(crate) fn mempool_mut(&mut self) -> &mut Mempool {
+        &mut self.mempool
+    }
+
+    pub(crate) fn ignore_mempool(&self) -> bool {
+        self.ignore_mempool
     }
 
     /// Blocknil patch (infra#139): the mempool is ready to serve: loaded from bitcoind at least

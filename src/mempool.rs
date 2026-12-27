@@ -11,7 +11,7 @@ use bindex::ScriptHash;
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 
 use crate::{
-    daemon::Daemon,
+    daemon::{Daemon, GetMempoolEntryResult},
     metrics::{Gauge, Metrics},
     signals::ExitFlag,
 };
@@ -22,6 +22,18 @@ pub(crate) struct Entry {
     pub fee: Amount,
     pub vsize: u64,
     pub has_unconfirmed_inputs: bool,
+}
+
+impl Entry {
+    pub(crate) fn new(txid: Txid, tx: Transaction, entry: GetMempoolEntryResult) -> Self {
+        Self {
+            txid,
+            tx,
+            vsize: entry.vsize,
+            fee: entry.fees.base,
+            has_unconfirmed_inputs: !entry.depends.is_empty(),
+        }
+    }
 }
 
 /// Mempool current state
@@ -53,6 +65,9 @@ impl MempoolSyncUpdate {
         old_txids: HashSet<Txid>,
         exit_flag: &ExitFlag,
     ) -> Result<MempoolSyncUpdate> {
+        let loaded = daemon.get_mempool_info()?.loaded.unwrap_or(true);
+        ensure!(loaded, "mempool not loaded");
+
         let txids = daemon.get_mempool_txids()?;
         debug!("loading {} mempool transactions", txids.len());
 
@@ -98,13 +113,7 @@ impl MempoolSyncUpdate {
                             return None;
                         }
                     };
-                    Some(Entry {
-                        txid: *txid,
-                        tx,
-                        vsize: entry.vsize,
-                        fee: entry.fees.base,
-                        has_unconfirmed_inputs: !entry.depends.is_empty(),
-                    })
+                    Some(Entry::new(*txid, tx, entry))
                 })
                 .collect();
 
@@ -187,19 +196,33 @@ impl Mempool {
             .collect()
     }
 
+    /// All txids, for the next [`MempoolSyncUpdate::poll`].
+    pub(crate) fn txids(&self) -> HashSet<Txid> {
+        self.entries.keys().copied().collect()
+    }
+
     /// Apply a [`MempoolSyncUpdate`] to the mempool state.
+    ///
+    /// Blocknil patch: `add_broadcast` may have changed the state since the update's `old_txids`
+    /// were taken. So a transaction to remove may be gone already, and one to add may be here
+    /// already, or have been replaced: what was broadcast wins until the next update.
     pub fn apply_sync_update(&mut self, update: MempoolSyncUpdate) {
         let removed = update.removed_entries.len();
         let added = update.new_entries.len();
 
         for txid_to_remove in update.removed_entries {
-            self.remove_entry(txid_to_remove);
+            if self.entries.contains_key(&txid_to_remove) {
+                self.remove_entry(txid_to_remove);
+            }
         }
 
         for entry in update.new_entries {
-            self.add_entry(entry);
+            if !self.entries.contains_key(&entry.txid) && self.conflicts(&entry.tx).is_empty() {
+                self.add_entry(entry);
+            }
         }
 
+        self.synced = true;
         self.update_metrics();
 
         debug!(
@@ -210,6 +233,37 @@ impl Mempool {
         );
     }
 
+    /// Blocknil patch: add a transaction bitcoind has just accepted from a client, without waiting
+    /// for the next update. What it replaces goes (with all descendants), as it did in bitcoind:
+    /// otherwise a fee bump would show both versions, and count both change outputs.
+    pub(crate) fn add_broadcast(&mut self, entry: Entry) {
+        if self.entries.contains_key(&entry.txid) {
+            return; // broadcast again
+        }
+        let mut replaced = self.conflicts(&entry.tx);
+        while let Some(txid) = replaced.pop() {
+            let Some(old) = self.entries.get(&txid) else {
+                continue; // reached twice
+            };
+            for vout in 0..old.tx.output.len() as u32 {
+                let spenders = self.filter_by_spending(&OutPoint::new(txid, vout));
+                replaced.extend(spenders.iter().map(|e| e.txid));
+            }
+            self.remove_entry(txid);
+        }
+        self.add_entry(entry);
+        self.update_metrics();
+    }
+
+    /// Transactions spending an output that `tx` spends too.
+    fn conflicts(&self, tx: &Transaction) -> Vec<Txid> {
+        tx.input
+            .iter()
+            .flat_map(|txi| self.filter_by_spending(&txi.previous_output))
+            .map(|e| e.txid)
+            .collect()
+    }
+
     fn update_metrics(&mut self) {
         for i in 0..FeeHistogram::BINS {
             let bin_index = FeeHistogram::BINS - i - 1; // from 63 to 0
@@ -218,35 +272,6 @@ impl Mempool {
             self.vsize.set(&label, self.fees.vsize[bin_index] as f64);
             self.count.set(&label, self.fees.count[bin_index] as f64);
         }
-    }
-
-    pub fn sync(&mut self, daemon: &Daemon, exit_flag: &ExitFlag) {
-        let loaded = match daemon.get_mempool_info() {
-            Ok(info) => info.loaded.unwrap_or(true),
-            Err(e) => {
-                warn!("mempool sync failed: {}", e);
-                return;
-            }
-        };
-        if !loaded {
-            warn!("mempool not loaded");
-            return;
-        }
-
-        let old_txids = HashSet::<Txid>::from_iter(self.entries.keys().copied());
-
-        let poll_result = MempoolSyncUpdate::poll(daemon, old_txids, exit_flag);
-
-        let sync_update = match poll_result {
-            Ok(sync_update) => sync_update,
-            Err(e) => {
-                warn!("mempool sync failed: {}", e);
-                return;
-            }
-        };
-
-        self.apply_sync_update(sync_update);
-        self.synced = true;
     }
 
     /// Add a transaction entry to the mempool and update the fee histogram.
@@ -378,9 +403,124 @@ impl Serialize for FeeHistogram {
 
 #[cfg(test)]
 mod tests {
-    use super::FeeHistogram;
-    use crate::bitcoin::Amount;
+    use super::{Entry, FeeHistogram, Mempool, MempoolSyncUpdate};
+    use crate::bitcoin::{
+        absolute::LockTime, transaction::Version, Amount, OutPoint, ScriptBuf, Sequence,
+        Transaction, TxIn, TxOut, Txid, Witness,
+    };
+    use crate::metrics::Metrics;
     use serde_json::json;
+    use std::collections::HashSet;
+
+    /// An entry spending `inputs`, with two outputs. `value` makes its txid unique.
+    fn entry(inputs: &[OutPoint], value: u64) -> Entry {
+        let output = TxOut {
+            value: Amount::from_sat(value),
+            script_pubkey: ScriptBuf::new(),
+        };
+        let input = |previous_output: &OutPoint| TxIn {
+            previous_output: *previous_output,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        };
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: inputs.iter().map(input).collect(),
+            output: vec![output.clone(), output],
+        };
+        Entry {
+            txid: tx.compute_txid(),
+            tx,
+            fee: Amount::from_sat(1000),
+            vsize: 100,
+            has_unconfirmed_inputs: false,
+        }
+    }
+
+    fn coin(vout: u32) -> OutPoint {
+        OutPoint::new(super::txid_max(), vout)
+    }
+
+    fn mempool(entries: Vec<Entry>) -> Mempool {
+        let mut mempool = Mempool::new(&Metrics::new("127.0.0.1:0".parse().unwrap()).unwrap());
+        mempool.apply_sync_update(update(entries, &[]));
+        mempool
+    }
+
+    fn update(new_entries: Vec<Entry>, removed: &[Txid]) -> MempoolSyncUpdate {
+        MempoolSyncUpdate {
+            new_entries,
+            removed_entries: removed.iter().copied().collect(),
+        }
+    }
+
+    /// The mempool holds exactly these, and its indexes and fee histogram agree.
+    fn assert_holds(mempool: &Mempool, txids: &[Txid]) {
+        assert_eq!(mempool.txids(), txids.iter().copied().collect());
+        let funding: HashSet<Txid> = mempool.by_funding.iter().map(|(_, t)| *t).collect();
+        let spending: HashSet<Txid> = mempool.by_spending.iter().map(|(_, t)| *t).collect();
+        assert_eq!(funding, mempool.txids());
+        assert_eq!(spending, mempool.txids());
+        let count: u64 = mempool.fees_histogram().count.iter().sum();
+        assert_eq!(count, txids.len() as u64);
+    }
+
+    #[test]
+    fn test_broadcast_replaces_conflicts_and_their_descendants() {
+        let old = entry(&[coin(0)], 1);
+        let child = entry(&[OutPoint::new(old.txid, 0)], 2);
+        // spends both, so it's reached twice
+        let grandchild = entry(
+            &[OutPoint::new(old.txid, 1), OutPoint::new(child.txid, 0)],
+            3,
+        );
+        let other = entry(&[coin(1)], 4);
+        let other_txid = other.txid;
+        let mut mempool = mempool(vec![old, child, grandchild, other]);
+
+        let bump = entry(&[coin(0), coin(2)], 5);
+        let bump_txid = bump.txid;
+        mempool.add_broadcast(bump);
+        assert_holds(&mempool, &[bump_txid, other_txid]);
+    }
+
+    #[test]
+    fn test_broadcast_twice() {
+        let mut mempool = mempool(vec![]);
+        mempool.add_broadcast(entry(&[coin(0)], 1));
+        mempool.add_broadcast(entry(&[coin(0)], 1));
+        assert_holds(&mempool, &[entry(&[coin(0)], 1).txid]);
+    }
+
+    /// Updates that were being fetched while a client broadcast `bump`, which replaced `old`.
+    #[test]
+    fn test_update_fetched_during_a_broadcast() {
+        let old = || entry(&[coin(0)], 1);
+        let bump = || entry(&[coin(0)], 2);
+        let broadcast = |known: Vec<Entry>| {
+            let mut mempool = mempool(known);
+            mempool.add_broadcast(bump());
+            mempool
+        };
+
+        // bitcoind's list was made after the broadcast: `bump` to add, `old` to remove
+        let mut mempool = broadcast(vec![old()]);
+        mempool.apply_sync_update(update(vec![bump()], &[old().txid]));
+        assert_holds(&mempool, &[bump().txid]);
+
+        // before it, and `old` was new then: it must not come back
+        let mut mempool = broadcast(vec![]);
+        mempool.apply_sync_update(update(vec![old()], &[]));
+        assert_holds(&mempool, &[bump().txid]);
+
+        // the next update settles whatever changed since
+        let newer = entry(&[coin(0)], 3);
+        let newer_txid = newer.txid;
+        mempool.apply_sync_update(update(vec![newer], &[bump().txid]));
+        assert_holds(&mempool, &[newer_txid]);
+    }
 
     #[test]
     fn test_histogram() {
