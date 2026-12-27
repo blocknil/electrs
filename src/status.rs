@@ -453,6 +453,10 @@ impl ScriptHashStatus {
 
     /// Get funding and spending entries from current mempool.
     /// Also cache relevant transactions.
+    ///
+    /// Blocknil patch: skip those already confirmed. After a new block its transactions stay in
+    /// `mempool` until the next reload, and a reload that started before the block brings them
+    /// back; they would be listed twice.
     fn sync_mempool(&self, mempool: &Mempool, mut outpoints: HashSet<OutPoint>) -> Vec<TxEntry> {
         let mut result = HashMap::<Txid, TxEntry>::new();
         // extract relevant funding transactions
@@ -477,6 +481,8 @@ impl ScriptHashStatus {
                 .or_insert_with(|| TxEntry::new(entry.txid))
                 .spent = spent_outpoints;
         }
+        let confirmed: HashSet<Txid> = self.confirmed_entries().map(|e| e.txid).collect();
+        result.retain(|txid, _| !confirmed.contains(txid));
         result.into_values().collect()
     }
 

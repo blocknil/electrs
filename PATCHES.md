@@ -11,7 +11,8 @@ changed only dependency versions and documentation, so the patches are the same 
 the vendored bindex version differs.
 
 Two problems motivated the fork. Both are about the same address history path. A third
-change (section 3) is about startup: when the Electrum port opens.
+change (section 3) is about startup: when the Electrum port opens. A fourth (section 4) moves
+the mempool reload off the loop that answers requests.
 
 ## 1. `index_lookup_limit` was dead code
 
@@ -133,11 +134,11 @@ has no issue or PR on it (searched 2026-12-02).
 
 **The mempool** (Esra, 2026-12-02, from the review): after a restart bitcoind loads
 `mempool.dat` for a while, and until it's done `getmempoolinfo` says `loaded: false` and
-electrs's mempool sync skips (`Mempool::sync`). Opening the port then would serve wallets
+electrs's mempool sync skips (now in `MempoolSyncUpdate::poll`). Opening the port then would serve wallets
 with no unconfirmed transactions. So `Mempool` now remembers whether a sync has loaded
 bitcoind's mempool (`is_synced`: set after a successful sync, never cleared), and the port
 also waits for that (`Tracker::mempool_ready`), unless `ignore_mempool` is set. While it
-waits, the main loop syncs once per `wait_duration` (10 s by default), as before. A failing
+waits, the mempool is tried once per `wait_duration` (10 s by default), as before. A failing
 `getmempoolinfo` or mempool poll keeps the port closed too, until a sync succeeds. So an
 electrs whose mempool RPC fails for good stays out of the gateway (it fails closed, and wallets
 use the other electrs) instead of serving an empty mempool.
@@ -172,6 +173,89 @@ that case doesn't arise: chain's unit has `PartOf=bitcoind.service` (infra#133),
 gets it as a drop-in (infra#139, `home/electrs-bitcoind.conf` in blocknil/infra). One gap
 remains on both boxes: after a bitcoind crash, the restart `PartOf=` passes on comes only when
 bitcoind's own `Restart=` fires (`RestartSec=10`), so clients can hang for about 10 s first.
+
+## 4. Every request waited for a mempool reload
+
+Upstream's main loop syncs whenever its request queue is empty, so after practically every batch
+of requests, and the next request waits for that. Half of a sync is the mempool: `getrawmempool`,
+then the entries and bodies of new transactions. On a production-size mempool of 168,000
+transactions the list alone is 11.8 MB and takes bitcoind 2.0-2.4 s. So every request took about
+2 s, a `server.ping` (microseconds of work) like any other, and a wallet that makes 14 calls one
+after the other waited half a minute.
+
+**Change**: a thread fetches the update (`src/reload.rs`), and the main loop only applies it. The
+split is that of upstream PR https://github.com/romanz/electrs/pull/970 (open since 2023), and so is
+adding a broadcast transaction at once. What differs from it is marked (+) below.
+
+- **Block sync stays on the main loop**, before every apply as well. It takes a few ms when there
+  is no new block, because bitcoind answers it from the chain, not the mempool.
+- **A connection of its own (+).** `Daemon` answers one call at a time. On a shared one,
+  `estimatefee`, `get_merkle` or a broadcast would still wait for the whole reload.
+- **When.** The triggers are upstream's: a batch of requests, a signal, or `wait_duration` without
+  either. One reload runs at a time, and requests during it add up to one more. After a reload comes
+  a pause (+) as long as the reload took, at most `wait_duration`. So bitcoind spends at most about
+  half its time on reloads; before, one busy client kept it at them all the time. Only a new block
+  skips the pause.
+- **A reload and a block (+).** The list can be older or newer than the block. Newer: it lacks the
+  block's transactions, and electrs may not have the block yet. So an update is applied only after
+  a sync that found no more blocks, and no transaction is missing from both. (Upstream has that
+  gap: the transaction disappeared until the next sync, up to `wait_duration`.) Older: it still has
+  them. So a script hash's mempool entries skip what its confirmed ones have (`src/status.rs`), and
+  no transaction is listed twice or goes back to unconfirmed.
+- **A client's own broadcast** (also `broadcast_package`) is added to the mempool as soon as
+  bitcoind has accepted it, with its fee and size from `getmempoolentry`, before any further
+  request is handled. What it replaces is removed with all descendants (+), as bitcoind did:
+  otherwise a fee bump would show both versions and count both change outputs. A reload that was
+  running meanwhile can't undo that: `apply_sync_update` skips what is there already and what
+  conflicts with a broadcast (+).
+- **Errors** in a reload are logged ("mempool sync failed", as before) and tried again at the next
+  trigger. If the thread itself is gone (a panic), electrs exits, as it did when the main loop
+  panicked, instead of serving a mempool that never changes.
+- **Shutdown** doesn't wait for a running reload.
+
+`server_loop_duration` has a new step, `mempool_reload`, and `sync` is now the blocks alone. The
+new log and debug lines name no client, address or transaction.
+
+Measured on regtest, both binaries built from this tree on the same machine, with a proxy that
+makes `getrawmempool` take 2 s:
+
+| median (max) | before | after |
+|---|---|---|
+| `server.ping` | 1.98 s (2.01 s, n=25) | 0.2 ms (1.1 ms, n=500) |
+| 20 pings in one JSON batch | 1.97 s (2.00 s, n=10) | 0.6 ms (1.8 ms, n=100) |
+| connect and 3 calls | 5.98 s (6.02 s, n=7) | 2.2 ms (12 ms, n=200) |
+| wallet start: 14 round trips, 40 addresses | 28.1 s (28.1 s, n=2) | 10 ms (17 ms, n=100) |
+| own broadcast, until the next `get_history` shows it | 4.04 s (4.11 s, n=10) | 88 ms (165 ms, n=10; nearly all of it `sendrawtransaction`) |
+| foreign transaction, until its notification, another client pinging | 2.9 s (4.0 s, n=36) | 4.1 s (6.1 s, n=36) |
+| the same on an idle server | 7.7 s (13.6 s, n=32) | 7.8 s (13.8 s, n=32) |
+| reorg, until its transaction is unconfirmed again | 2.0 s (2.1 s, n=5) | 2.1 s (2.1 s, n=5) |
+
+The main loop's own share of a reload was measured apart, on 168,000 synthetic transactions: 3 ms to
+copy the txids at its start, 3 ms to apply 1,000 new and 1,000 removed ones at its end.
+
+What clients can notice:
+- Someone else's transaction appears later on a busy server, by the pause: at worst after three
+  reload times instead of two. On an idle server nothing changes.
+- A transaction that a confirmed one replaced, or that a reorg returned to the mempool, needs a
+  reload that starts after the block. If one is running already, that is up to two reload times
+  instead of one.
+- In a rare case an own transaction can drop out for one reload: bitcoind had evicted it, and the
+  client broadcasts it again while a reload is running whose list was made before.
+- With `sync_once`, electrs exits without loading the mempool first.
+
+Not covered: requests that need bitcoind's mempool themselves (`transaction.broadcast`,
+`transaction.get` of an unconfirmed transaction, `estimatefee`) wait while bitcoind holds its
+mempool lock to build the list, and every client waits with them, since the main loop makes these
+calls. The proxy doesn't show that: it delays `getrawmempool` alone.
+
+**Test:** `contrib/regtest_smoke.py` ends with electrs behind that proxy: latency (`server.ping`, and
+calls that go to bitcoind), the pause, one reload at a time, an own broadcast, a fee bump and a
+package during a reload, a foreign transaction's notification, a block during a reload (list older
+and newer), a reorg, failing reloads and the recovery, shutdown during a reload, the port gate of
+section 3, `ignore_mempool` and `sync_once`. On the unpatched code the latency checks, the pause,
+the newer list, requests during failing reloads and the quick shutdown fail. Unit tests cover the
+schedule (`src/reload.rs`) and what a broadcast does to the mempool and to a running reload
+(`src/mempool.rs`).
 
 ## Changes in `vendor/bindex`
 
@@ -209,7 +293,7 @@ than passed inline, because cc-rs reads it per spawned compiler.
 
 starts a throwaway Bitcoin Core 32.1 regtest node and that binary, and calls every Electrum
 method our clients use, `blockchain.scripthash.get_history_paged` in every shape, and the
-`index_lookup_limit` refusal. Its expectations come from bitcoind (`getblock ... 3`), not from
+`index_lookup_limit` refusal, and the checks of section 4. Its expectations come from bitcoind (`getblock ... 3`), not from
 electrs, so the two cannot agree on something wrong. Pass `--bitcoind-dir` if Core 32.1 is not
 at `~/core-releases/32.1`.
 

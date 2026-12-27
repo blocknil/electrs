@@ -128,7 +128,8 @@ fn answer(stream: TcpStream, mode: Mode, polls: &AtomicUsize) {
                 let error = serde_json::json!({"code": -1, "message": "fake failure"});
                 (500, serde_json::Value::Null, error)
             }
-            (Mode::Ready, "getrawmempool") => ok(serde_json::json!([])), // an empty mempool
+            // an empty mempool. While loading too, as bitcoind does: only `loaded` tells
+            (Mode::LoadingMempool | Mode::Ready, "getrawmempool") => ok(serde_json::json!([])),
             _ => {
                 let error = serde_json::json!({"code": -32601, "message": "Method not found"});
                 (500, serde_json::Value::Null, error)

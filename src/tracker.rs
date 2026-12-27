@@ -6,7 +6,6 @@ use bindex::{IndexedChain, ScriptHash};
 
 use crate::{
     config::Config,
-    daemon::Daemon,
     mempool::{FeeHistogram, Mempool},
     metrics::Metrics,
     signals::ExitFlag,
@@ -69,15 +68,24 @@ impl Tracker {
         status.get_unspent()
     }
 
-    pub(crate) fn sync(&mut self, daemon: &Daemon, exit_flag: &ExitFlag) -> Result<bool> {
+    /// Index a batch of new blocks. Returns true if there were none. The mempool is reloaded
+    /// apart from it (Blocknil patch, src/reload.rs).
+    pub(crate) fn sync_chain(&mut self, exit_flag: &ExitFlag) -> Result<bool> {
         exit_flag.poll()?;
         let stats = self.index.sync(1000)?;
-        let done = stats.indexed_blocks == 0;
-        if done && !self.ignore_mempool {
-            self.mempool.sync(daemon, exit_flag);
-            // TODO: double check tip - and retry on diff
-        }
-        Ok(done)
+        Ok(stats.indexed_blocks == 0)
+    }
+
+    pub(crate) fn mempool(&self) -> &Mempool {
+        &self.mempool
+    }
+
+    pub(crate) fn mempool_mut(&mut self) -> &mut Mempool {
+        &mut self.mempool
+    }
+
+    pub(crate) fn ignore_mempool(&self) -> bool {
+        self.ignore_mempool
     }
 
     /// Blocknil patch (infra#139): the mempool is ready to serve: loaded from bitcoind at least
