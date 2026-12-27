@@ -353,6 +353,14 @@ disconnect, a slow client's progress, and both reasons to stop reading. A client
 without a FIN was tested by hand on Linux, only with the same socket calls in a script: it is
 noticed by the same limit.
 
+**The log** no longer holds what clients ask for or get. A failed send logged the whole answer, a
+client's complete history in one line of several MB. Refused requests were logged as they came, or
+with the transaction they were about. Now a line names the client's number, the reason and sizes, and
+for an error from bitcoind its code. One error message to clients changed with it: `get_merkle` says
+"missing txid in the block at <height>", without the txid and block hash. With `--log-filters`
+at debug, requests and answers are still logged in full. The smoke test looks for a script hash and
+a txid in the log after a dropped client and four kinds of wrong request.
+
 ## Changes in `vendor/bindex`
 
     src/index/mod.rs   TxNum::{MAX, from_u32, to_u32}         (build a seek position)

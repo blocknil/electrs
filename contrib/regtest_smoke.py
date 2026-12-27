@@ -974,6 +974,36 @@ def slow_client_checks(node, start_electrs, e_port, electrs_log, mine):
         others("one sends without end")
         endless.reset()
 
+        # what a client asked for and got isn't in the log, also when it's dropped or asks wrongly
+        addr = cli("getnewaddress", "", "bech32", wallet="miner")
+        sh = scripthash(json.loads(cli("getaddressinfo", addr, wallet="miner"))["scriptPubKey"])
+        txid = cli("sendtoaddress", addr, "0.01", wallet="miner")
+        x = Electrum(e_port)
+        for _ in range(100):
+            if x.ok("blockchain.scripthash.get_history", [sh]):
+                break
+            time.sleep(0.1)
+        dropped = RawClient(e_port)
+        dropped.request([{"jsonrpc": "2.0", "id": i, "method": "blockchain.scripthash.get_history",
+                          "params": [sh]} for i in range(50_000)])
+        time.sleep(1)
+        dropped.reset()
+        height = x.ok("blockchain.headers.subscribe")["height"]
+        errors = [x.call("blockchain.scripthash.get_history", [sh, 1, 2]),
+                  x.call("blockchain.transaction.get_merkle", [txid, height]),
+                  x.send({"wrong": [sh, txid]})]
+        x.s.sendall(f'{{"broken {sh} {txid}\n'.encode())
+        errors.append(json.loads(x.f.readline()))
+        x.close()
+        time.sleep(1)
+        with open(electrs_log) as f:
+            f.seek(log_start)
+            text = f.read()
+        check("slow clients: no script hash or txid in the log after errors and a dropped client",
+              all(e.get("error") for e in errors) and "disconnected" in text
+              and sh not in text and txid not in text and max(map(len, text.split("\n"))) < 2000,
+              f"longest line: {max(map(len, text.split(chr(10))))}")
+
         # shutdown with stuck clients
         for x in stuck:
             x.reset()

@@ -582,7 +582,7 @@ impl Rpc {
         };
         let txids = self.daemon.get_block_txids(blockhash)?;
         match txids.iter().position(|current_txid| *current_txid == *txid) {
-            None => bail!("missing txid {} in block {}", txid, blockhash),
+            None => bail!("missing txid in the block at {}", height), // logged: don't name it
             Some(position) => {
                 let proof = Proof::create(&txids, position);
                 Ok(json!({
@@ -847,13 +847,19 @@ impl Call {
         match result {
             Ok(value) => result_msg(&self.id, value),
             Err(err) => {
-                warn!("RPC {} failed: {:#}", self.method, err);
                 match err
                     .downcast_ref::<jsonrpc::Error>()
                     .and_then(extract_bitcoind_error)
                 {
-                    Some(e) => error_msg(&self.id, RpcError::DaemonError(e.clone())),
-                    None => error_msg(&self.id, RpcError::BadRequest(err)),
+                    Some(e) => {
+                        // not its message, which can name a transaction (a replaced one)
+                        warn!("RPC {} failed: bitcoind error {}", self.method, e.code);
+                        error_msg(&self.id, RpcError::DaemonError(e.clone()))
+                    }
+                    None => {
+                        warn!("RPC {} failed: {:#}", self.method, err);
+                        error_msg(&self.id, RpcError::BadRequest(err))
+                    }
                 }
             }
         }
@@ -880,9 +886,10 @@ fn convert<T>(params: Value) -> std::result::Result<T, StandardError>
 where
     T: serde::de::DeserializeOwned,
 {
-    let params_str = params.to_string();
-    serde_json::from_value(params).map_err(|err| {
-        warn!("invalid params {}: {}", params_str, err);
+    let size = params.to_string().len();
+    serde_json::from_value(params).map_err(|_| {
+        // Blocknil patch: neither the params nor the error, which quotes them
+        warn!("invalid params ({} bytes)", size);
         StandardError::InvalidParams
     })
 }
@@ -910,12 +917,12 @@ fn parse_requests(line: &str) -> Result<Requests, StandardError> {
             // parse RPC from JSON
             Ok(requests) => Ok(requests),
             Err(err) => {
-                warn!("invalid RPC request ({:?}): {}", line, err);
+                warn!("invalid RPC request ({} bytes): {}", line.len(), err);
                 Err(StandardError::InvalidRequest)
             }
         },
         Err(err) => {
-            warn!("invalid JSON ({:?}): {}", line, err);
+            warn!("invalid JSON ({} bytes): {}", line.len(), err);
             Err(StandardError::ParseError)
         }
     }
