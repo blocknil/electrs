@@ -8,6 +8,7 @@ use std::{
     iter::once,
     net::TcpListener,
     sync::Arc,
+    time::Duration,
 };
 
 use crate::{
@@ -295,7 +296,16 @@ fn handle_peer_events(
 
 fn accept_loop(listener: TcpListener, server_tx: Sender<Event>) -> Result<()> {
     for (peer_id, conn) in listener.incoming().enumerate() {
-        let stream = conn.context("failed to accept")?;
+        // Blocknil patch: don't end the loop, which would close the port for good. The usual cause
+        // is that the process has no file handle left, and that passes when clients leave.
+        let stream = match conn {
+            Ok(stream) => stream,
+            Err(e) => {
+                warn!("failed to accept: {}", e);
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
         let connection = match Connection::new(stream) {
             Ok(connection) => Arc::new(connection),
             Err(e) => {

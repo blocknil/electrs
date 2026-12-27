@@ -324,10 +324,12 @@ and a client that reads a few bytes now and then restarts it for ever.
 - **A client that is behind** gets one notification of the latest state when it has caught up, at the
   next sync, instead of every one in between. Until then a subscribed address answers with the state
   of its last notification.
-- **Memory.** Not reading requests is what bounds it: a client that sends without end and reads
-  nothing is stopped by its own socket. Upstream read them all into an unbounded queue. What a
-  client can hold is 1 MiB plus the answers to 100 requests. There is no limit on one answer (a JSON
-  batch is one), none per server, and none on the length of a request line, as before.
+- **Memory.** 100 clients that asked for 6 MB and read nothing, 20 at a time, took electrs to 747 MB
+  at most, most of it left over from building the answers. Not reading requests is what bounds it: a
+  client that sends without end and reads nothing is stopped by its own socket. Upstream read them
+  all into an unbounded queue. What a client can hold is 1 MiB plus the answers to 100 requests.
+  There is no limit on one answer (a JSON batch is one), none per server, and none on the length of
+  a request line, as before.
 - **Closing.** A removed client still gets what is queued, then the connection is closed. That
   covers one that sends its requests and closes its sending side. At shutdown nothing waits.
 - **Cost.** One more thread per connection, one socket handle less: 500 idle connections took 23 MB
@@ -338,21 +340,27 @@ and a client that reads a few bytes now and then restarts it for ever.
 
 | median (max), regtest | before | after |
 |---|---|---|
-| others, while a client doesn't read | no answer | ping at most 1.6 ms |
+| others, while a client doesn't read | no answer | ping at most 1.7 ms |
 | `server.ping`, 500 other connections, n=3000 | 0.26 ms (0.51 ms) | 0.27 ms (0.64 ms) |
 | 2,000 requests at once, n=10 | 4.2 ms (4.4 ms) | 5.0 ms (8.9 ms) |
 | 10,000 requests at once, n=10 | 21 ms (23 ms) | 24 ms (28 ms) |
 | an answer of 6 MB, fast client, n=10 | 245 ms (270 ms) | 255 ms (276 ms) |
 
-**Test:** `contrib/regtest_smoke.py`, after section 4's checks: one client that stops reading, one that
-reads 200 bytes a second and twenty that stop, each while another client pings, sees a new block and
-is notified of a transaction; a slow reader gets all of its answer; one that was behind gets its
-answer, then what it missed; 5,000 requests at once are answered in order; requests without end
-aren't read without end; exit with clients stuck. On the unpatched code all of these fail but the
-slow reader, the one that was behind, and the order. Unit tests in `src/connection.rs` cover the
-disconnect, a slow client's progress, and both reasons to stop reading. A client that vanishes
-without a FIN was tested by hand on Linux, only with the same socket calls in a script: it is
-noticed by the same limit.
+**Test:** `contrib/regtest_smoke.py`, after section 4's checks: one client that stops reading, one
+that reads 200 bytes a second and twenty that stop, each while another client pings, sees a new
+block and is notified of a transaction; a slow reader gets all of its answer; one that was behind
+gets its answer, then what it missed; 5,000 requests at once are answered in order; requests without
+end aren't read without end; a connection is closed after bytes that aren't text; 150 connections
+with 120 file handles; exit with clients stuck. On the unpatched code all of these fail but the slow
+reader, the one that was behind, and the order (seen in parts: the run ends early there). Unit tests
+in `src/connection.rs` cover the disconnect, a slow client's progress, and both reasons to stop
+reading. A client that vanishes without a FIN was tested by hand on Linux, only with the same socket
+calls in a script: it is noticed by the same limit.
+
+**Out of file handles.** `accept_loop` ended at the first failed accept, and with it the port was
+closed until a restart, though electrs went on running. One client opening more connections than
+the process may have (`ulimit -n`) was enough. A failed accept is now logged and tried again after
+0.1 s. Threads aren't covered: if the system refuses to start one, the loop still ends in a panic.
 
 **The log** no longer holds what clients ask for or get. A failed send logged the whole answer, a
 client's complete history in one line of several MB. Refused requests were logged as they came, or

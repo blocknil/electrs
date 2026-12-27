@@ -45,6 +45,7 @@ import http.server
 import json
 import os
 import re
+import resource
 import select
 import shutil
 import signal
@@ -890,20 +891,23 @@ def slow_client_checks(node, start_electrs, e_port, electrs_log, mine):
             x.request(large_request())
         time.sleep(3)
         others("twenty stopped reading")
-        first = rss()
+        most = 0
+        for _ in range(5):
+            for x in many:
+                x.s.settimeout(30)
+                x.read(1)  # it has been answered
+            most = max(most, rss())
+            for x in many:
+                x.reset()
+            many = [RawClient(e_port) for _ in range(20)]
+            for x in many:
+                x.request(large_request())
         for x in many:
             x.reset()
-        time.sleep(1)
-        many = [RawClient(e_port) for _ in range(20)]
-        for x in many:
-            x.request(large_request())
-        time.sleep(3)
-        again = rss()
-        check("slow clients: the memory of 20 unread answers of 6 MB is used again after a reset",
-              again - first < 100, f"{base} MB before, {first} MB with the first 20, "
-              f"{again} MB with the next 20")
-        for x in many:
-            x.reset()
+        # Mostly what 20 at once leave behind in the allocator. Answers that were kept would add
+        # 130 MB with each round.
+        check("slow clients: memory doesn't grow with 100 clients that don't read, 20 at a time",
+              most < 1000, f"{base} MB before, at most {most} MB")
 
         # slow but honest: the whole answer, in order. Half-closed, as a one-shot client does.
         slow = RawClient(e_port)
@@ -927,6 +931,7 @@ def slow_client_checks(node, start_electrs, e_port, electrs_log, mine):
         behind.s.sendall(json.dumps(large_request()).encode() + b"\n")
         time.sleep(1)
         cli("sendtoaddress", addr, "0.01", wallet="miner")
+        time.sleep(4)  # it's seen before the block, but not told
         cli("generatetoaddress", 1, mine)
         height = int(cli("getblockcount"))
         time.sleep(4)
@@ -943,7 +948,8 @@ def slow_client_checks(node, start_electrs, e_port, electrs_log, mine):
         now = [h["height"] for h in behind.ok("blockchain.scripthash.get_history", [sh])]
         behind.close()
         check("slow clients: one that was behind gets its answer, then what it missed",
-              exactly(answer, 100_000) and ok and now == [height], f"{heights} {len(statuses)}")
+              exactly(answer, 100_000) and ok and now == [height] and len(statuses) == 1,
+              f"{heights} {len(statuses)}")
 
         # many requests at once, answers of very different sizes: in the order of the requests
         pipe = Electrum(e_port)
@@ -975,6 +981,17 @@ def slow_client_checks(node, start_electrs, e_port, electrs_log, mine):
         others("one sends without end")
         endless.reset()
 
+        # bytes that aren't text (TLS on this port): closed, not kept until something is sent
+        tls = RawClient(e_port)
+        tls.s.sendall(b"\x16\x03\x01\xff\xfe\n")
+        tls.s.settimeout(3)
+        try:
+            closed = tls.read(1) == b""
+        except OSError as e:
+            closed = isinstance(e, ConnectionError)
+        check("slow clients: a connection that isn't Electrum is closed", closed)
+        tls.s.close()
+
         # what a client asked for and got isn't in the log, also when it's dropped or asks wrongly
         addr = cli("getnewaddress", "", "bech32", wallet="miner")
         sh = scripthash(json.loads(cli("getaddressinfo", addr, wallet="miner"))["scriptPubKey"])
@@ -1005,9 +1022,32 @@ def slow_client_checks(node, start_electrs, e_port, electrs_log, mine):
               and sh not in text and txid not in text and max(map(len, text.split("\n"))) < 2000,
               f"longest line: {max(map(len, text.split(chr(10))))}")
 
-        # shutdown with stuck clients
+        # as many clients as it has file handles for, and more: it serves again when they leave
         for x in stuck:
             x.reset()
+        stuck = []
+        electrs.terminate()
+        electrs.wait(10)
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (120, limits[1]))  # electrs inherits it
+        try:
+            electrs, c = start_electrs("--wait-duration-secs", "2")
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+        c.close()
+        crowd = []
+        try:
+            for _ in range(150):
+                crowd.append(socket.create_connection(("127.0.0.1", e_port), timeout=5))
+        except OSError:
+            pass
+        time.sleep(1)
+        for x in crowd:
+            x.close()
+        time.sleep(2)
+        others("150 were connected, more than there are file handles")
+
+        # shutdown with stuck clients
         stuck = [RawClient(e_port) for _ in range(3)]
         for x in stuck:
             x.request(large_request())
