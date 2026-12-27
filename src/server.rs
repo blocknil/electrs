@@ -4,13 +4,15 @@ use rayon::prelude::*;
 
 use std::{
     collections::hash_map::HashMap,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader},
     iter::once,
-    net::{Shutdown, TcpListener, TcpStream},
+    net::TcpListener,
+    sync::Arc,
 };
 
 use crate::{
     config::Config,
+    connection::Connection,
     daemon::Daemon,
     electrum::{Client, Rpc},
     metrics::{self, Metrics},
@@ -23,30 +25,24 @@ use crate::{
 struct Peer {
     id: usize,
     client: Client,
-    stream: TcpStream,
+    connection: Arc<Connection>,
 }
 
 impl Peer {
-    fn new(id: usize, stream: TcpStream) -> Self {
+    fn new(id: usize, connection: Arc<Connection>) -> Self {
         let client = Client::default();
-        Self { id, client, stream }
-    }
-
-    fn send(&mut self, values: Vec<String>) -> Result<()> {
-        for mut value in values {
-            debug!("{}: send {}", self.id, value);
-            value += "\n";
-            self.stream
-                .write_all(value.as_bytes())
-                .with_context(|| format!("failed to send response: {:?}", value))?;
+        Self {
+            id,
+            client,
+            connection,
         }
-        Ok(())
     }
+}
 
-    fn disconnect(self) {
-        if let Err(e) = self.stream.shutdown(Shutdown::Both) {
-            warn!("{}: failed to shutdown TCP connection {}", self.id, e)
-        }
+/// Disconnects the client, once it has what is queued for it.
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.connection.finish();
     }
 }
 
@@ -214,7 +210,6 @@ fn notify_peers(rpc: &Rpc, peers: HashMap<usize, Peer>) -> HashMap<usize, Peer> 
             Ok(()) => Some((peer.id, peer)),
             Err(e) => {
                 error!("failed to notify peer {}: {}", peer.id, e);
-                peer.disconnect();
                 None
             }
         })
@@ -222,10 +217,19 @@ fn notify_peers(rpc: &Rpc, peers: HashMap<usize, Peer>) -> HashMap<usize, Peer> 
 }
 
 fn notify_peer(rpc: &Rpc, peer: &mut Peer) -> Result<()> {
+    // Blocknil patch: a client that is behind is notified of what is new when it has caught up, so
+    // notifications don't pile up here.
+    if peer.connection.is_behind() {
+        return Ok(());
+    }
     let notifications = rpc
         .update_client(&mut peer.client)
         .context("failed to generate notifications")?;
-    peer.send(notifications)
+    for notification in &notifications {
+        debug!("{}: send {}", peer.id, notification);
+    }
+    peer.connection
+        .send(notifications)
         .context("failed to send notifications")
 }
 
@@ -235,7 +239,7 @@ struct Event {
 }
 
 enum Message {
-    New(TcpStream),
+    New(Arc<Connection>),
     Request(String),
     Done,
 }
@@ -260,9 +264,9 @@ fn handle_peer_events(
     let mut done = false;
     for msg in messages {
         match msg {
-            Message::New(stream) => {
+            Message::New(connection) => {
                 debug!("{}: connected", peer_id);
-                peers.insert(peer_id, Peer::new(peer_id, stream));
+                peers.insert(peer_id, Peer::new(peer_id, connection));
             }
             Message::Request(line) => lines.push(line),
             Message::Done => {
@@ -274,13 +278,16 @@ fn handle_peer_events(
     let result = match peers.get_mut(&peer_id) {
         Some(peer) => {
             let responses = rpc.handle_requests(&mut peer.client, &lines);
-            peer.send(responses)
+            for response in &responses {
+                debug!("{}: send {}", peer_id, response);
+            }
+            peer.connection.answer(responses)
         }
         None => return, // unknown peer
     };
     if let Err(e) = result {
         error!("{}: disconnecting due to {}", peer_id, e);
-        peers.remove(&peer_id).unwrap().disconnect();
+        peers.remove(&peer_id);
     } else if done {
         peers.remove(&peer_id); // already disconnected, just remove from peers' map
     }
@@ -289,24 +296,41 @@ fn handle_peer_events(
 fn accept_loop(listener: TcpListener, server_tx: Sender<Event>) -> Result<()> {
     for (peer_id, conn) in listener.incoming().enumerate() {
         let stream = conn.context("failed to accept")?;
+        let connection = match Connection::new(stream) {
+            Ok(connection) => Arc::new(connection),
+            Err(e) => {
+                debug!("{}: disconnected: {}", peer_id, e); // some systems fail this after a reset
+                continue;
+            }
+        };
+        let writer = connection.clone();
+        spawn("send_loop", move || {
+            let result = writer.send_loop();
+            result.with_context(|| format!("{}: disconnected", peer_id))
+        });
         let tx = server_tx.clone();
         spawn("recv_loop", move || {
-            let result = recv_loop(peer_id, &stream, tx);
-            if let Err(e) = stream.shutdown(Shutdown::Read) {
-                warn!("{}: failed to shutdown TCP receiving {}", peer_id, e)
-            }
+            let result = recv_loop(peer_id, &connection, &tx);
+            // Blocknil patch: also after an error (a reset, or TLS on this port), else the peer and
+            // its threads would stay until something is sent to it, which may be never.
+            let msg = Message::Done;
+            tx.send(Event { peer_id, msg })?;
             result
         });
     }
     Ok(())
 }
 
-fn recv_loop(peer_id: usize, stream: &TcpStream, server_tx: Sender<Event>) -> Result<()> {
-    let msg = Message::New(stream.try_clone()?);
+fn recv_loop(
+    peer_id: usize,
+    connection: &Arc<Connection>,
+    server_tx: &Sender<Event>,
+) -> Result<()> {
+    let msg = Message::New(connection.clone());
     server_tx.send(Event { peer_id, msg })?;
 
     let mut first_line = true;
-    for line in BufReader::new(stream).lines() {
+    for line in BufReader::new(connection.stream()).lines() {
         if let Err(e) = &line {
             if first_line && e.kind() == std::io::ErrorKind::InvalidData {
                 warn!("InvalidData on first line may indicate client attempted to connect using SSL when server expects unencrypted communication.")
@@ -314,13 +338,14 @@ fn recv_loop(peer_id: usize, stream: &TcpStream, server_tx: Sender<Event>) -> Re
         }
         let line = line.with_context(|| format!("{}: recv failed", peer_id))?;
         debug!("{}: recv {}", peer_id, line);
+        if !connection.wait_for_room() {
+            break;
+        }
         let msg = Message::Request(line);
         server_tx.send(Event { peer_id, msg })?;
         first_line = false;
     }
 
     debug!("{}: disconnected", peer_id);
-    let msg = Message::Done;
-    server_tx.send(Event { peer_id, msg })?;
     Ok(())
 }

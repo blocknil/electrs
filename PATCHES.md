@@ -12,7 +12,7 @@ the vendored bindex version differs.
 
 Two problems motivated the fork. Both are about the same address history path. A third
 change (section 3) is about startup: when the Electrum port opens. A fourth (section 4) moves
-the mempool reload off the loop that answers requests.
+the mempool reload off the loop that answers requests, and a fifth (section 5) the writes to clients.
 
 ## 1. `index_lookup_limit` was dead code
 
@@ -296,6 +296,62 @@ failing reloads and the quick shutdown fail, and most reorg checks, because it a
 subscribers of a history without the transaction. Unit tests cover the
 schedule (`src/reload.rs`) and what a broadcast does to the mempool and to a running reload
 (`src/mempool.rs`).
+
+## 5. A client that stopped reading stopped everyone
+
+Upstream writes answers and notifications on the main loop with a blocking `write_all` and no time
+limit. A client that stops reading (a phone that lost its connection, a suspended laptop) while a
+large answer is on its way holds that loop until the system gives up on the connection, which can
+take hours. Until then no other client is served, no block is indexed and SIGTERM is ignored.
+Reported upstream with field evidence: https://github.com/romanz/electrs/issues/1326 (open).
+
+**Change** (`src/connection.rs`), the third suggestion of that issue: the main loop only queues the
+lines, and each connection has a thread that writes them, in order. A time limit on the socket
+(the first suggestion) is smaller, but the main loop would still wait for it, once per such client,
+and a client that reads a few bytes now and then restarts it for ever.
+
+| limit | value | what happens |
+|---|---|---|
+| no data taken at all | 120 s, up to three times that if the system took part of a write | disconnected |
+| unsent data | 1 MiB | the client is *behind*: its next requests aren't read and it isn't notified until it has caught up |
+| requests waiting for the main loop | 100 per client | the next ones aren't read |
+
+- **A slow but honest client** is never cut off while it makes progress, however long an answer
+  takes: there is no limit on the time or size of an answer. "Progress" is what the system reports,
+  and it does so in steps: for a client reading 10 kB/s after a fast start, every 54 s (measured on
+  Linux), hence 120 s. Slower than about 5 kB/s after a fast start can be cut off.
+- **A client that is behind** gets one notification of the latest state when it has caught up, at the
+  next sync, instead of every one in between. Until then a subscribed address answers with the state
+  of its last notification.
+- **Memory.** Not reading requests is what bounds it: a client that sends without end and reads
+  nothing is stopped by its own socket. Upstream read them all into an unbounded queue. What a
+  client can hold is 1 MiB plus the answers to 100 requests. There is no limit on one answer (a JSON
+  batch is one), none per server, and none on the length of a request line, as before.
+- **Closing.** A removed client still gets what is queued, then the connection is closed. That
+  covers one that sends its requests and closes its sending side. At shutdown nothing waits.
+- **Cost.** One more thread per connection, one socket handle less: 500 idle connections took 23 MB
+  instead of 14 MB, 1,000 threads instead of 500, 500 handles instead of 1,000.
+- A connection that ended with an error (a reset, or TLS on this port) stayed open in electrs until
+  something was sent to it, which could be never: 100 TLS attempts left 100 sockets. It is removed
+  at once now.
+
+| median (max), regtest | before | after |
+|---|---|---|
+| others, while a client doesn't read | no answer | ping at most 1.6 ms |
+| `server.ping`, 500 other connections, n=3000 | 0.26 ms (0.51 ms) | 0.27 ms (0.64 ms) |
+| 2,000 requests at once, n=10 | 4.2 ms (4.4 ms) | 5.0 ms (8.9 ms) |
+| 10,000 requests at once, n=10 | 21 ms (23 ms) | 24 ms (28 ms) |
+| an answer of 6 MB, fast client, n=10 | 245 ms (270 ms) | 255 ms (276 ms) |
+
+**Test:** `contrib/regtest_smoke.py`, after section 4's checks: one client that stops reading, one that
+reads 200 bytes a second and twenty that stop, each while another client pings, sees a new block and
+is notified of a transaction; a slow reader gets all of its answer; one that was behind gets its
+answer, then what it missed; 5,000 requests at once are answered in order; requests without end
+aren't read without end; exit with clients stuck. On the unpatched code all of these fail but the
+slow reader, the one that was behind, and the order. Unit tests in `src/connection.rs` cover the
+disconnect, a slow client's progress, and both reasons to stop reading. A client that vanishes
+without a FIN was tested by hand on Linux, only with the same socket calls in a script: it is
+noticed by the same limit.
 
 ## Changes in `vendor/bindex`
 

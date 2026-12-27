@@ -14,7 +14,8 @@ that the paged method is not affected by the limit.
 
 Last, it runs electrs through a small local proxy that makes ``getrawmempool`` take 2 s, as on a
 node with a large mempool, and checks that requests don't wait for it, and that what wallets see
-stays right meanwhile (PATCHES.md, section 4).
+stays right meanwhile (PATCHES.md, section 4). Then it lets clients stop reading, read slowly, or
+send without reading, and checks that the others notice nothing (section 5).
 
 Expectations are cross-checked against bitcoind itself (every block's transactions with
 prevouts, ``getblock ... 3``), not against electrs' own other methods, so a change that
@@ -47,6 +48,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -782,6 +784,218 @@ def background_reload_checks(node, start_electrs, e_port, electrs_log, mine):
             electrs.wait(30)
 
 
+class RawClient:
+    """A connection that is read only when told to, with a small receive buffer."""
+
+    def __init__(self, port):
+        self.s = socket.socket()
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+        self.s.connect(("127.0.0.1", port))
+
+    def request(self, *payloads):
+        self.s.sendall(b"".join(json.dumps(p).encode() + b"\n" for p in payloads))
+
+    def read(self, size):
+        return self.s.recv(size)
+
+    def reset(self):
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.s.close()
+
+
+def large_request(n=100_000):
+    """One line whose answer is about 63 bytes times n: far more than the socket buffers hold."""
+    return [{"jsonrpc": "2.0", "id": i, "method": "server.version", "params": ["t", "1.4"]}
+            for i in range(n)]
+
+
+def slow_client_checks(node, start_electrs, e_port, electrs_log, mine):
+    """A client that doesn't read its answers must cost the others nothing (PATCHES.md, section 5)."""
+    cli = node.cli
+    log_start = os.path.getsize(electrs_log)
+    electrs, c = start_electrs("--wait-duration-secs", "2")
+    c.close()
+
+    def rss():
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(electrs.pid)], capture_output=True)
+        return int(out.stdout) // 1024  # MB
+
+    def others(name):
+        """Another client gets fast answers, a new block, and a notification of a transaction."""
+        detail, x = "", None
+        try:
+            x = Electrum(e_port)
+            x.s.settimeout(5)
+            height = x.ok("blockchain.headers.subscribe")["height"]
+            addr = cli("getnewaddress", "", "bech32", wallet="miner")
+            sh = scripthash(json.loads(cli("getaddressinfo", addr,
+                                           wallet="miner"))["scriptPubKey"])
+            x.ok("blockchain.scripthash.subscribe", [sh])
+            pings = []
+            for _ in range(100):
+                pings.append(timed(lambda: x.ok("server.ping"))[0])
+                time.sleep(0.01)
+            cli("generatetoaddress", 1, mine)
+            block = x.listen(6, lambda n: n["method"] == "blockchain.headers.subscribe"
+                             and n["params"][0]["height"] == height + 1)
+            cli("sendtoaddress", addr, "0.01", wallet="miner")
+            tx = x.listen(8, lambda n: n["params"][0] == sh)
+            ok = max(pings) < 0.2 and block and tx
+            detail = f"ping max={max(pings) * 1000:.1f} ms, block {block}, transaction {tx}"
+        except (OSError, ValueError) as e:
+            ok, detail = False, f"no answer: {e!r}"
+        finally:
+            if x:
+                x.close()
+        check(f"slow clients: {name}: others are served", ok, detail)
+        return ok
+
+    def exactly(data, n):
+        """The answer to large_request(n), whole and in order."""
+        return [a["id"] for a in json.loads(data)] == list(range(n))
+
+    try:
+        others("none")
+        base = rss()
+
+        # one that stops reading, with the connection open
+        stuck = [RawClient(e_port)]
+        stuck[0].request(large_request())
+        time.sleep(1)
+        good = others("one stopped reading")
+        if not good:
+            stuck.pop().reset()  # so the rest can run
+
+        # one that reads a few bytes at a time
+        drip_stop = threading.Event()
+        dripper = RawClient(e_port)
+        dripper.request(large_request())
+
+        def drip():
+            while not drip_stop.is_set():
+                dripper.read(10)
+                time.sleep(0.05)
+        thread = threading.Thread(target=drip)
+        thread.start()
+        time.sleep(1)
+        others("one reads 200 bytes a second")
+        drip_stop.set()
+        thread.join()
+        dripper.reset()
+
+        # twenty that stop reading
+        many = [RawClient(e_port) for _ in range(20)]
+        for x in many:
+            x.request(large_request())
+        time.sleep(3)
+        others("twenty stopped reading")
+        first = rss()
+        for x in many:
+            x.reset()
+        time.sleep(1)
+        many = [RawClient(e_port) for _ in range(20)]
+        for x in many:
+            x.request(large_request())
+        time.sleep(3)
+        again = rss()
+        check("slow clients: the memory of 20 unread answers of 6 MB is used again after a reset",
+              again - first < 100, f"{base} MB before, {first} MB with the first 20, "
+              f"{again} MB with the next 20")
+        for x in many:
+            x.reset()
+
+        # slow but honest: the whole answer, in order. Half-closed, as a one-shot client does.
+        slow = RawClient(e_port)
+        slow.request(large_request())
+        slow.s.shutdown(socket.SHUT_WR)
+        data, begin_slow = b"", time.monotonic()
+        while chunk := slow.read(1 << 16):
+            data += chunk
+            time.sleep(len(chunk) / 1_000_000)  # 1 MB/s
+        took = time.monotonic() - begin_slow
+        slow.s.close()
+        check("slow clients: a slow reader gets its whole answer", exactly(data, 100_000),
+              f"{len(data)} bytes in {took:.1f} s")
+
+        # behind while a block and a transaction come: told once it has caught up
+        behind = Electrum(e_port)
+        addr = cli("getnewaddress", "", "bech32", wallet="miner")
+        sh = scripthash(json.loads(cli("getaddressinfo", addr, wallet="miner"))["scriptPubKey"])
+        behind.ok("blockchain.scripthash.subscribe", [sh])
+        behind.ok("blockchain.headers.subscribe")
+        behind.s.sendall(json.dumps(large_request()).encode() + b"\n")
+        time.sleep(1)
+        cli("sendtoaddress", addr, "0.01", wallet="miner")
+        cli("generatetoaddress", 1, mine)
+        height = int(cli("getblockcount"))
+        time.sleep(4)
+        answer = behind.f.readline()
+        heights, statuses = [], []
+
+        def told(n):
+            if n["method"] == "blockchain.headers.subscribe":
+                heights.append(n["params"][0]["height"])
+            else:
+                statuses.append(n["params"][1])
+            return heights[-1:] == [height] and statuses
+        ok = behind.listen(8, told)
+        now = [h["height"] for h in behind.ok("blockchain.scripthash.get_history", [sh])]
+        behind.close()
+        check("slow clients: one that was behind gets its answer, then what it missed",
+              exactly(answer, 100_000) and ok and now == [height], f"{heights} {len(statuses)}")
+
+        # many requests at once, answers of very different sizes: in the order of the requests
+        pipe = Electrum(e_port)
+        n = 5000
+        for i in range(n):
+            method, params = [("server.ping", []), ("blockchain.block.headers", [0, 2016]),
+                              ("server.features", [])][i % 3]
+            line = json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+            pipe.s.sendall(line.encode() + b"\n")
+        time.sleep(3)  # reads nothing meanwhile: the answers are about 40 MB
+        ids = [json.loads(pipe.f.readline())["id"] for _ in range(n)]
+        pipe.close()
+        check(f"slow clients: {n} requests at once are answered in order", ids == list(range(n)))
+
+        # requests without end, reading nothing: its own socket stops it
+        endless = RawClient(e_port)
+        endless.s.settimeout(1)
+        before, sent = rss(), 0
+        line = json.dumps({"id": 1, "method": "blockchain.block.headers",
+                           "params": [0, 2016]}).encode() + b"\n"
+        try:
+            while sent < 50_000_000:
+                sent += endless.s.send(line * 100)
+        except TimeoutError:
+            pass
+        grown = rss() - before
+        check("slow clients: requests without end are not read without end",
+              sent < 10_000_000 and grown < 100, f"{sent} bytes sent, {grown} MB more")
+        others("one sends without end")
+        endless.reset()
+
+        # shutdown with stuck clients
+        for x in stuck:
+            x.reset()
+        stuck = [RawClient(e_port) for _ in range(3)]
+        for x in stuck:
+            x.request(large_request())
+        time.sleep(1)
+        electrs.terminate()
+        try:
+            took, rc = timed(lambda: electrs.wait(10))
+        except subprocess.TimeoutExpired:
+            took, rc = 10, None
+        check("slow clients: a clean exit with clients stuck", rc == 0 and took < 2,
+              f"rc={rc} {took:.2f} s")
+        for x in stuck:
+            x.reset()
+    finally:
+        if electrs.poll() is None:
+            electrs.kill()
+            electrs.wait(30)
+
+
 def scripthash(spk_hex):
     return hashlib.sha256(bytes.fromhex(spk_hex)).digest()[::-1].hex()
 
@@ -1089,6 +1303,7 @@ def main():
         electrs = None
 
         background_reload_checks(node, start_electrs, e_port, log.name, mine)
+        slow_client_checks(node, start_electrs, e_port, log.name, mine)
     finally:
         if electrs:
             electrs.terminate()

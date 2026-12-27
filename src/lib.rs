@@ -8,6 +8,7 @@ extern crate log;
 extern crate serde_derive;
 
 mod config;
+mod connection;
 mod daemon;
 mod electrum;
 mod mempool;
