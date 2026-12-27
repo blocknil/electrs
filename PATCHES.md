@@ -13,6 +13,7 @@ the vendored bindex version differs.
 Two problems motivated the fork. Both are about the same address history path. A third
 change (section 3) is about startup: when the Electrum port opens. A fourth (section 4) moves
 the mempool reload off the loop that answers requests, and a fifth (section 5) the writes to clients.
+Section 6 takes an upstream crash fix that our refusal made reachable.
 
 ## 1. `index_lookup_limit` was dead code
 
@@ -360,6 +361,30 @@ for an error from bitcoind its code. One error message to clients changed with i
 "missing txid in the block at <height>", without the txid and block hash. With `--log-filters`
 at debug, requests and answers are still logged in full. The smoke test looks for a script hash and
 a txid in the log after a dropped client and four kinds of wrong request.
+
+## 6. A duplicate subscribe in one batch crashed electrs (romanz/electrs#1324)
+
+`scripthashes_subscribe` computes the status of every script hash the client hasn't
+subscribed to yet, keyed by hash, then answers the batch's items in order, taking each
+status out of that map. A batch holding the same `blockchain.scripthash.subscribe` twice
+puts the hash in the map once. If its status is an error, the first copy takes the error
+out and subscribes nothing; the second finds no entry, and upstream's
+`.expect("missing scripthash status")` panics, which takes electrs down.
+
+Upstream, a status fails only on a DB or bitcoind error. Here the `index_lookup_limit`
+refusal (section 1) is an error too, so any client could crash the server at will by
+subscribing twice to one busy address in one batch (upstream issue #1239).
+
+**Change**: upstream PR romanz/electrs#1324 (open, `53e2dfacf`), as written: the missing
+entry is a JSON-RPC error item ("missing scripthash status", code 1), not a panic. The
+first copy still gets the refusal; the other items in the batch are answered as before.
+The duplicate's message isn't the refusal's text, because `anyhow::Error` isn't `Clone`.
+
+**Test**: `contrib/regtest_smoke.py`, under `--index-lookup-limit 5`, sends one batch with
+two subscribes to the large address and one to a small one, then checks that the answer has
+three items (the refusal, "missing scripthash status", and a status) and that electrs still
+runs and answers `server.ping`. Without the change the connection drops and the process
+exits.
 
 ## Changes in `vendor/bindex`
 
